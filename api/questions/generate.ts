@@ -1,32 +1,36 @@
-import 'dotenv/config';
 import crypto from 'crypto';
-import express, { type Request, type Response } from 'express';
-import fs from 'fs';
-import path from 'path';
+import type { IncomingMessage, ServerResponse } from 'http';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import {
   assessTopicInputFormat,
   isBuiltinTrack,
   validateGeneratedQuestions,
-} from './src/game/customDeck.ts';
+} from '../../src/game/customDeck.js';
 
-const PORT = Number(process.env.PORT) || 3000;
+type NodeRequest = IncomingMessage & {
+  body?: unknown;
+  method?: string;
+};
 
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
-  },
-});
+const MAX_BODY_BYTES = 16 * 1024;
+const SCREEN_TIMEOUT_MS = 8_000;
+const ATTEMPT_TIMEOUT_MS = 20_000;
+
+const FOCUS_ANGLES = [
+  'real-world troubleshooting, core fundamentals, trade-offs, and practical edge cases',
+  'mental models, common mistakes, best practices, and diagnostic scenarios',
+  'terminology, underlying mechanisms, safety/precision standards, and comparison questions',
+  'hands-on workflows, performance or efficiency, failure modes, and design decisions',
+  'foundational principles, modern conventions, subtle gotchas, and applied problem solving',
+];
 
 const screeningResponseSchema = {
   type: Type.OBJECT,
   properties: {
     allowed: {
       type: Type.BOOLEAN,
-      description: 'True only if category and topic are safe, real, and suitable for an educational/technical quiz.',
+      description:
+        'True only if category and topic are safe, real, and suitable for an educational/technical quiz.',
     },
     reason: {
       type: Type.STRING,
@@ -34,7 +38,8 @@ const screeningResponseSchema = {
     },
     message: {
       type: Type.STRING,
-      description: 'Short, respectful 1-sentence message in the requested language explaining why it was rejected (or empty when allowed).',
+      description:
+        'Short, respectful 1-sentence message in the requested language explaining why it was rejected (or empty when allowed).',
     },
   },
   required: ['allowed', 'reason', 'message'],
@@ -72,7 +77,8 @@ const quizResponseSchema = {
       },
       codeSnippet: {
         type: Type.STRING,
-        description: 'Optional short 1-4 line code, command, query, or formula example (no markdown fences). Omit for non-code topics like cooking or mechanics.',
+        description:
+          'Optional short 1-4 line code, command, query, or formula example (no markdown fences). Omit for non-code topics like cooking or mechanics.',
       },
       sourceLabel: {
         type: Type.STRING,
@@ -96,17 +102,6 @@ const quizResponseSchema = {
   },
 };
 
-const SCREEN_TIMEOUT_MS = 8_000;
-const ATTEMPT_TIMEOUT_MS = 20_000;
-
-const FOCUS_ANGLES = [
-  'real-world troubleshooting, core fundamentals, trade-offs, and practical edge cases',
-  'mental models, common mistakes, best practices, and diagnostic scenarios',
-  'terminology, underlying mechanisms, safety/precision standards, and comparison questions',
-  'hands-on workflows, performance or efficiency, failure modes, and design decisions',
-  'foundational principles, modern conventions, subtle gotchas, and applied problem solving',
-];
-
 class TopicPolicyError extends Error {
   code: 'UNSAFE_TOPIC' | 'INVALID_TOPIC' | 'INVALID_CATEGORY';
   constructor(code: 'UNSAFE_TOPIC' | 'INVALID_TOPIC' | 'INVALID_CATEGORY', message: string) {
@@ -114,6 +109,124 @@ class TopicPolicyError extends Error {
     this.name = 'TopicPolicyError';
     this.code = code;
   }
+}
+
+class RequestBodyError extends Error {
+  status: number;
+  code: string;
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = 'RequestBodyError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+let cachedClient: { key: string; client: GoogleGenAI } | null = null;
+
+function getAiClient(apiKey: string): GoogleGenAI {
+  if (!cachedClient || cachedClient.key !== apiKey) {
+    cachedClient = {
+      key: apiKey,
+      client: new GoogleGenAI({
+        apiKey,
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      }),
+    };
+  }
+  return cachedClient.client;
+}
+
+function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+  res.statusCode = status;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  res.end(JSON.stringify(payload));
+}
+
+async function readJsonBody(req: NodeRequest): Promise<Record<string, unknown>> {
+  if (req.body !== undefined) {
+    if (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) {
+      return req.body as Record<string, unknown>;
+    }
+    if (typeof req.body === 'string') {
+      if (Buffer.byteLength(req.body, 'utf8') > MAX_BODY_BYTES) {
+        throw new RequestBodyError(413, 'PAYLOAD_TOO_LARGE', 'Request body is too large.');
+      }
+      try {
+        const parsed = JSON.parse(req.body);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed as Record<string, unknown>;
+        }
+      } catch {
+        throw new RequestBodyError(400, 'INVALID_JSON', 'Invalid JSON body.');
+      }
+    }
+    throw new RequestBodyError(400, 'INVALID_JSON', 'Expected a JSON object.');
+  }
+
+  return new Promise<Record<string, unknown>>((resolve, reject) => {
+    let totalBytes = 0;
+    let settled = false;
+    let tooLarge = false;
+    const hardCapBytes = 256 * 1024;
+    const chunks: Buffer[] = [];
+
+    const fail = (err: RequestBodyError) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
+    req.on('data', (chunk: Buffer | string) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > hardCapBytes) {
+        fail(new RequestBodyError(413, 'PAYLOAD_TOO_LARGE', 'Request body is too large.'));
+        req.destroy();
+        return;
+      }
+      if (totalBytes > MAX_BODY_BYTES) {
+        tooLarge = true;
+        chunks.length = 0;
+        return;
+      }
+      chunks.push(buf);
+    });
+
+    req.on('end', () => {
+      if (settled) return;
+      if (tooLarge) {
+        fail(new RequestBodyError(413, 'PAYLOAD_TOO_LARGE', 'Request body is too large.'));
+        return;
+      }
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) {
+        settled = true;
+        resolve({});
+        return;
+      }
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          settled = true;
+          resolve(parsed as Record<string, unknown>);
+          return;
+        }
+        fail(new RequestBodyError(400, 'INVALID_JSON', 'Expected a JSON object.'));
+      } catch {
+        fail(new RequestBodyError(400, 'INVALID_JSON', 'Invalid JSON body.'));
+      }
+    });
+
+    req.on('error', () => {
+      fail(new RequestBodyError(400, 'INVALID_JSON', 'Could not read request body.'));
+    });
+  });
 }
 
 function sanitizeLabel(input: unknown): string {
@@ -153,7 +266,10 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
   });
 }
 
-function defaultPolicyMessage(code: 'UNSAFE_TOPIC' | 'INVALID_TOPIC' | 'INVALID_CATEGORY', language: 'en' | 'es'): string {
+function defaultPolicyMessage(
+  code: 'UNSAFE_TOPIC' | 'INVALID_TOPIC' | 'INVALID_CATEGORY',
+  language: 'en' | 'es'
+): string {
   if (code === 'UNSAFE_TOPIC') {
     return language === 'es'
       ? 'Este tema no está permitido porque puede atentar contra la seguridad o el bienestar de las personas. Elige un tema técnico o práctico seguro.'
@@ -170,6 +286,7 @@ function defaultPolicyMessage(code: 'UNSAFE_TOPIC' | 'INVALID_TOPIC' | 'INVALID_
 }
 
 async function screenTopicWithGemini(
+  ai: GoogleGenAI,
   category: string,
   topic: string,
   language: 'en' | 'es'
@@ -241,7 +358,12 @@ async function screenTopicWithGemini(
   throw new TopicPolicyError(reasonCode, msg);
 }
 
-async function generateWithRetry(category: string, topic: string, language: 'en' | 'es') {
+async function generateWithRetry(
+  ai: GoogleGenAI,
+  category: string,
+  topic: string,
+  language: 'en' | 'es'
+) {
   const targetLang = language === 'es' ? 'Spanish' : 'English';
   const runSeed = crypto.randomUUID().slice(0, 8);
   const focusAngle = FOCUS_ANGLES[crypto.randomInt(0, FOCUS_ANGLES.length)];
@@ -310,45 +432,64 @@ async function generateWithRetry(category: string, topic: string, language: 'en'
   throw lastError;
 }
 
-const app = express();
-app.use(express.json({ limit: '16kb' }));
+export default async function handler(req: NodeRequest, res: ServerResponse): Promise<void> {
+  if (req.method !== 'POST') {
+    res.setHeader('Allow', 'POST');
+    sendJson(res, 405, {
+      error: 'Method not allowed. Use POST.',
+      code: 'METHOD_NOT_ALLOWED',
+    });
+    return;
+  }
 
-app.post('/api/questions/generate', async (req: Request, res: Response) => {
-  const language: 'en' | 'es' = req.body?.language === 'es' ? 'es' : 'en';
+  let language: 'en' | 'es' = 'en';
 
   try {
-    if (!process.env.GEMINI_API_KEY) {
-      res.status(503).json({
-        error: 'GEMINI_API_KEY is not configured. Add it in Settings > Secrets to generate topics.',
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      sendJson(res, 503, {
+        error: 'GEMINI_API_KEY is not configured. Add it in your environment variables to generate topics.',
         code: 'MISSING_API_KEY',
       });
       return;
     }
 
-    const category = sanitizeLabel(req.body?.category);
-    const topic = sanitizeLabel(req.body?.topic);
+    const body = await readJsonBody(req);
+    language = body.language === 'es' ? 'es' : 'en';
+    const category = sanitizeLabel(body.category);
+    const topic = sanitizeLabel(body.topic);
 
     // Layer 1: Instant 0ms deterministic validation
     const formatCheck = assessTopicInputFormat(category, topic);
     if (!formatCheck.ok && formatCheck.code) {
-      res.status(400).json({
+      sendJson(res, 400, {
         error: defaultPolicyMessage(formatCheck.code, language),
         code: formatCheck.code,
       });
       return;
     }
 
+    const ai = getAiClient(apiKey);
+
     // Layer 2: Fast LLM safety & appropriateness check for non-builtin tracks
     if (!isBuiltinTrack(category, topic)) {
-      await screenTopicWithGemini(category, topic, language);
+      await screenTopicWithGemini(ai, category, topic, language);
     }
 
     // Layer 3: Always generate fresh randomized questions via Gemini
-    const questions = await generateWithRetry(category, topic, language);
-    res.json({ category, topic, language, questions });
+    const questions = await generateWithRetry(ai, category, topic, language);
+    sendJson(res, 200, { category, topic, language, questions });
   } catch (err) {
+    if (err instanceof RequestBodyError) {
+      sendJson(res, err.status, {
+        error: err.message,
+        code: err.code,
+      });
+      return;
+    }
+
     if (err instanceof TopicPolicyError) {
-      res.status(400).json({
+      sendJson(res, 400, {
         error: err.message,
         code: err.code,
       });
@@ -359,17 +500,18 @@ app.post('/api/questions/generate', async (req: Request, res: Response) => {
     const isAuth = /API_KEY_INVALID|PERMISSION_DENIED|401|403/i.test(rawMsg);
     const isQuota = /RESOURCE_EXHAUSTED|429/i.test(rawMsg);
     const isTimeout = /timed out|timeout/i.test(rawMsg);
+    const isUnavailable = /503|UNAVAILABLE|overloaded|high demand/i.test(rawMsg);
 
     if (isAuth) {
-      res.status(403).json({
-        error: 'API key was rejected. Please verify your key in Settings > Secrets.',
+      sendJson(res, 403, {
+        error: 'API key was rejected. Please verify GEMINI_API_KEY in your environment settings.',
         code: 'API_KEY_INVALID',
       });
       return;
     }
 
     if (isQuota) {
-      res.status(429).json({
+      sendJson(res, 429, {
         error: 'Rate limit or quota reached. Please wait a moment and try again.',
         code: 'QUOTA_EXCEEDED',
       });
@@ -377,54 +519,28 @@ app.post('/api/questions/generate', async (req: Request, res: Response) => {
     }
 
     if (isTimeout) {
-      res.status(504).json({
+      sendJson(res, 504, {
         error: 'Generating this topic took too long. Please try again.',
         code: 'TIMEOUT',
       });
       return;
     }
 
+    if (isUnavailable) {
+      sendJson(res, 503, {
+        error:
+          language === 'es'
+            ? 'El servicio de preguntas está con alta demanda temporal. Intenta de nuevo en unos segundos.'
+            : 'The question generator is temporarily experiencing high demand. Please try again in a few seconds.',
+        code: 'MODEL_BUSY',
+      });
+      return;
+    }
+
     console.error('[api/questions/generate]', rawMsg);
-    res.status(502).json({
+    sendJson(res, 502, {
       error: 'Could not generate questions right now. Please try again.',
       code: 'GENERATION_FAILED',
     });
   }
-});
-
-async function startServer() {
-  const isProd = process.env.NODE_ENV === 'production';
-
-  if (!isProd) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
-    app.use((req: Request, res: Response, next) => {
-      if (req.path.startsWith('/api/')) {
-        next();
-        return;
-      }
-      const indexHtml = path.join(distDir, 'index.html');
-      if (fs.existsSync(indexHtml)) {
-        res.sendFile(indexHtml);
-      } else {
-        res.status(404).send('Build output not found.');
-      }
-    });
-  }
-
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Server listening on http://localhost:${PORT}`);
-  });
 }
-
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
