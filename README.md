@@ -35,7 +35,7 @@ Juego de trivia interactivo inspirado en *¿Quién quiere ser millonario?*, dise
 ## Stack tecnológico
 
 - **Frontend:** React 19, TypeScript, Vite 8, Tailwind CSS v4, Lucide Icons, Motion, Canvas Confetti
-- **Backend:** Express, `@google/genai` (llamadas a Gemini exclusivamente del lado del servidor)
+- **Backend:** Función serverless de Node.js para Vercel (`api/questions/generate.ts`) + `@google/genai` (llamadas a Gemini exclusivamente del lado del servidor)
 - **Pruebas unitarias:** `node:test` + `tsx`
 
 ## Requisitos previos
@@ -63,24 +63,29 @@ Juego de trivia interactivo inspirado en *¿Quién quiere ser millonario?*, dise
 
    ```env
    GEMINI_API_KEY="TU_CLAVE_DE_GEMINI"
-   PORT=3000
    ```
 
-3. Inicia el servidor de desarrollo (frontend + API en el puerto `3000`):
+3. Inicia el entorno de desarrollo (interfaz Vite + adaptador local para `api/questions/generate.ts` en el puerto `3000`):
 
    ```bash
    npm run dev
    ```
 
+   *(Opcionalmente, si prefieres emular el runtime exacto de Vercel, ejecuta `npx vercel dev`.)*
+
 4. Abre `http://localhost:3000` en tu navegador.
+
+## Despliegue en Vercel (Hobby)
+
+El proyecto está listo para desplegarse como sitio estático de **Vite** (`dist/`) más una función serverless en **`api/questions/generate.ts`** (sin Express). Consulta la guía paso a paso en [`VERCEL-DEPLOY.md`](./VERCEL-DEPLOY.md).
 
 ## Scripts disponibles
 
 | Comando | Descripción |
 | --- | --- |
-| `npm run dev` | Inicia Express + Vite en modo desarrollo (`http://localhost:3000`) |
-| `npm run build` | Compila el frontend de producción en `dist/` |
-| `npm start` | Ejecuta el servidor en modo producción |
+| `npm run dev` | Inicia Vite en desarrollo (`http://localhost:3000`) ejecutando `api/questions/generate.ts` mediante un adaptador solo local |
+| `npm run build` | Compila el sitio estático de producción en `dist/` |
+| `npm start` | Previsualiza el build estático de `dist/` (`vite preview` en el puerto `3000`) |
 | `npm run lint` | Ejecuta la verificación de tipos con TypeScript (`tsc --noEmit`) |
 | `node --import tsx --test src/game/engine.test.ts` | Ejecuta las pruebas unitarias del motor y validadores |
 
@@ -103,15 +108,23 @@ Valida la categoría y el tema en servidor y genera un mazo de 10 preguntas en e
 **Respuestas principales:**
 
 - `200 OK`: `{ category, topic, language, questions }` (10 preguntas validadas).
-- `400 Bad Request`: tema o categoría inválidos (`INVALID_TOPIC`, `INVALID_CATEGORY`) o bloqueados por seguridad (`UNSAFE_TOPIC`).
+- `400 Bad Request`: tema o categoría inválidos (`INVALID_TOPIC`, `INVALID_CATEGORY`), JSON inválido (`INVALID_JSON`) o bloqueados por seguridad (`UNSAFE_TOPIC`).
 - `403 Forbidden`: clave de API inválida (`API_KEY_INVALID`).
+- `405 Method Not Allowed`: método HTTP distinto a `POST` (`METHOD_NOT_ALLOWED`).
+- `413 Payload Too Large`: el cuerpo supera el límite de 16 KB (`PAYLOAD_TOO_LARGE`).
 - `429 Too Many Requests`: límite de cuota alcanzado (`QUOTA_EXCEEDED`).
+- `503 Service Unavailable`: falta `GEMINI_API_KEY` (`MISSING_API_KEY`) o alta demanda temporal del modelo (`MODEL_BUSY`).
 - `504 Gateway Timeout`: tiempo de generación agotado (`TIMEOUT`).
 
 ## Estructura del proyecto
 
 ```text
-├── server.ts                  # Servidor Express + ruta /api/questions/generate + filtro de seguridad
+├── api/
+│   └── questions/
+│       └── generate.ts        # Función serverless Vercel (POST /api/questions/generate) + filtro de seguridad
+├── vercel.json                # Configuración de Vite estático y reescritura SPA excluyendo /api/*
+├── vite.config.ts             # Configuración de Vite + adaptador dev-only para /api/questions/generate
+├── VERCEL-DEPLOY.md           # Guía detallada de despliegue en Vercel (plan Hobby)
 ├── index.html                 # Punto de entrada HTML
 ├── .env.example               # Plantilla de variables de entorno
 └── src/
@@ -138,7 +151,7 @@ Valida la categoría y el tema en servidor y genera un mazo de 10 preguntas en e
 
 ## Notas de seguridad y privacidad
 
-- La clave `GEMINI_API_KEY` se usa únicamente en el servidor (`server.ts`) y nunca se envía al navegador.
+- La clave `GEMINI_API_KEY` se usa únicamente en el servidor (`api/questions/generate.ts`) y nunca se envía al navegador.
 - No se almacenan cuentas ni datos en bases de datos externas; el nombre del jugador, récord, logros y preferencias se guardan únicamente en el `localStorage` del navegador.
 - Las URLs de referencia se sanitizan para permitir únicamente protocolos `http:` y `https:`.
 
