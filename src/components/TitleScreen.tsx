@@ -490,8 +490,22 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
 
       <footer className="mx-auto w-full max-w-7xl border-t border-slate-900/8 px-4 py-4 text-center text-xs text-slate-500 sm:px-6 lg:px-8 dark:border-white/8 dark:text-slate-400">
         {language === 'en'
-          ? 'Interview Millionaire · Technical practice studio by norkadev'
-          : 'Interview Millionaire · Estudio de práctica técnica por norkadev'}
+          ? (
+            <>
+              Interview Millionaire · Technical practice studio by{' '}
+              <a className="underline underline-offset-2 hover:text-slate-700 dark:hover:text-slate-200" href="https://norkadev.github.io/norkadev/">
+                norkadev
+              </a>
+            </>
+          )
+          : (
+            <>
+              Interview Millionaire · Estudio de práctica técnica por{' '}
+              <a className="underline underline-offset-2 hover:text-slate-700 dark:hover:text-slate-200" href="https://norkadev.github.io/norkadev/">
+                norkadev
+              </a>
+            </>
+          )}
       </footer>
     </div>
   );
