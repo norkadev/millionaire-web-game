@@ -25,10 +25,20 @@ Esta guía explica cómo desplegar **Interview Millionaire** en una cuenta gratu
    - **Build Command:** `npm run build`
    - **Output Directory:** `dist`
 4. Antes de desplegar, abre la sección **Environment Variables** y agrega:
-   - **Name:** `GEMINI_API_KEY`
+   - **Name:** `GEMINI_API_KEY` (proveedor principal y voz TTS)
    - **Value:** tu clave privada de Gemini API
    - **Environments:** marca `Production`, `Preview` y `Development` según necesites.
-   - *Importante:* nunca antepongas `VITE_` a esta variable; así se mantiene exclusivamente en el servidor.
+   - *Importante:* nunca antepongas `VITE_` a ninguna clave; así se mantienen exclusivamente en el servidor.
+
+   **Proveedores de respaldo gratuitos opcionales (orden fijo: `Gemini → Groq → OpenRouter`):**
+   Solo se activan los que tengan clave configurada; si Gemini llega a su límite de cuota (`429`) o falla, el endpoint salta automáticamente al siguiente proveedor disponible (tanto para el filtro de seguridad como para la generación de preguntas):
+
+   | Variable | Proveedor | Modelo por defecto (opcional) |
+   | --- | --- | --- |
+   | `GROQ_API_KEY` | Groq (`api.groq.com`) | `GROQ_MODEL=openai/gpt-oss-120b` |
+   | `OPENROUTER_API_KEY` | OpenRouter (`openrouter.ai`) | `OPENROUTER_MODEL=openrouter/free` |
+
+   También puedes sobrescribir el modelo de Gemini con `GEMINI_MODEL`. La respuesta JSON de `POST /api/questions/generate` incluye `provider`, `model` y `usedFallback` (y se registra un log breve en los logs de Vercel sin exponer claves ni prompts).
 5. Haz clic en **Deploy** y espera a que termine la compilación.
 
 ## 4. Verificación posterior al despliegue

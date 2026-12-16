@@ -1,6 +1,6 @@
 {
   "name": "Interview Millionaire",
   "description": "A broadcast-style technical interview quiz game with a 10-tier prize ladder, lifelines, inline code questions, and bilingual support.",
-  "requestFramePermissions": [],
+  "requestFramePermissions": ["microphone"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

@@ -1,5 +1,5 @@
 import React from 'react';
-import { Award, LogOut, Moon, Sun, Volume2, VolumeX } from 'lucide-react';
+import { Award, LogOut, Mic, MicOff, Moon, Sun, Volume2, VolumeX } from 'lucide-react';
 import type { Language, ThemeMode } from '../game/types';
 import { BrandMark } from './BrandMark';
 
@@ -11,6 +11,9 @@ interface GameHeaderProps {
   badgeCount: number;
   showLeave?: boolean;
   showLanguageToggle?: boolean;
+  showVoiceToggle?: boolean;
+  voiceEnabled?: boolean;
+  onToggleVoice?: () => void;
   onToggleLanguage: () => void;
   onToggleTheme: () => void;
   onToggleMute: () => void;
@@ -25,6 +28,9 @@ export const GameHeader: React.FC<GameHeaderProps> = ({
   badgeCount,
   showLeave = false,
   showLanguageToggle = true,
+  showVoiceToggle = false,
+  voiceEnabled = false,
+  onToggleVoice,
   onToggleLanguage,
   onToggleTheme,
   onToggleMute,
@@ -59,6 +65,44 @@ export const GameHeader: React.FC<GameHeaderProps> = ({
               </span>
             </span>
           </div>
+
+          {showVoiceToggle && onToggleVoice && (
+            <button
+              type="button"
+              onClick={onToggleVoice}
+              aria-pressed={voiceEnabled}
+              data-testid="voice-toggle"
+              aria-label={
+                voiceEnabled
+                  ? language === 'en'
+                    ? 'Mute Voice'
+                    : 'Silenciar Voz'
+                  : language === 'en'
+                    ? 'Enable Voice'
+                    : 'Activar Voz'
+              }
+              className={`inline-flex h-8 items-center gap-1.5 rounded-md border px-2 text-xs font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-500 sm:h-9 sm:px-3 whitespace-nowrap ${
+                voiceEnabled
+                  ? 'border-amber-600 bg-amber-500 text-slate-950 hover:bg-amber-400 dark:border-amber-400 dark:bg-amber-400 dark:text-slate-950'
+                  : 'border-slate-900/15 text-slate-700 hover:border-amber-600/50 hover:text-amber-700 dark:border-white/15 dark:text-slate-300 dark:hover:border-amber-400/50 dark:hover:text-amber-300'
+              }`}
+            >
+              {voiceEnabled ? (
+                <Mic className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              ) : (
+                <MicOff className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              )}
+              <span className="hidden sm:inline">
+                {voiceEnabled
+                  ? language === 'en'
+                    ? 'Mute Voice'
+                    : 'Silenciar Voz'
+                  : language === 'en'
+                    ? 'Enable Voice'
+                    : 'Activar Voz'}
+              </span>
+            </button>
+          )}
 
           <button
             type="button"

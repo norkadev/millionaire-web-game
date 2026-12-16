@@ -1,5 +1,5 @@
 import React from 'react';
-import { ArrowRight, Moon, Plus, Sun, Volume2, VolumeX } from 'lucide-react';
+import { ArrowRight, Headphones, Moon, Plus, Square, Sun, Volume2, VolumeX } from 'lucide-react';
 import { CATEGORIES, TOPICS } from '../game/questions';
 import type { CategoryId, Language, ThemeMode, TopicId } from '../game/types';
 import { BrandMark } from './BrandMark';
@@ -18,6 +18,7 @@ interface TitleScreenProps {
   language: Language;
   theme: ThemeMode;
   muted: boolean;
+  isPlayingIntro: boolean;
   onNameChange: (name: string) => void;
   onCategoryChange: (category: CategoryId) => void;
   onSelectCustomCategory: () => void;
@@ -26,6 +27,7 @@ interface TitleScreenProps {
   onSelectCustomMode: () => void;
   onCustomTopicChange: (value: string) => void;
   onStart: () => void;
+  onToggleIntro: () => void;
   onToggleLanguage: () => void;
   onToggleTheme: () => void;
   onToggleMute: () => void;
@@ -44,6 +46,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
   language,
   theme,
   muted,
+  isPlayingIntro,
   onNameChange,
   onCategoryChange,
   onSelectCustomCategory,
@@ -52,6 +55,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
   onSelectCustomMode,
   onCustomTopicChange,
   onStart,
+  onToggleIntro,
   onToggleLanguage,
   onToggleTheme,
   onToggleMute,
@@ -80,6 +84,46 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
         </div>
 
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            data-testid="intro-audio-toggle"
+            onClick={onToggleIntro}
+            disabled={muted}
+            aria-pressed={isPlayingIntro}
+            aria-label={
+              isPlayingIntro
+                ? language === 'en'
+                  ? 'Stop intro audio'
+                  : 'Detener intro'
+                : language === 'en'
+                  ? 'Play intro audio'
+                  : 'Escuchar intro'
+            }
+            className={`inline-flex h-9 items-center gap-2 rounded-md border px-3 text-xs font-semibold transition-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-500 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap ${
+              isPlayingIntro
+                ? 'border-amber-500 bg-amber-500 text-slate-950 dark:border-amber-400 dark:bg-amber-400 dark:text-slate-950'
+                : 'border-slate-900/12 bg-white/70 text-slate-700 hover:border-amber-600/60 hover:text-amber-700 dark:border-white/15 dark:bg-[#091426]/70 dark:text-slate-200 dark:hover:border-amber-400/60 dark:hover:text-amber-300'
+            }`}
+          >
+            {isPlayingIntro ? (
+              <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
+                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-slate-950/60" />
+                <span className="relative inline-flex h-2 w-2 rounded-full bg-slate-950" />
+              </span>
+            ) : (
+              <Headphones className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            )}
+            <span className="hidden sm:inline">
+              {isPlayingIntro
+                ? language === 'en'
+                  ? 'Stop intro'
+                  : 'Detener intro'
+                : language === 'en'
+                  ? 'Play intro'
+                  : 'Escuchar intro'}
+            </span>
+            {isPlayingIntro && <Square className="h-2.5 w-2.5 shrink-0 fill-current sm:hidden" aria-hidden="true" />}
+          </button>
           <button
             type="button"
             onClick={onToggleMute}

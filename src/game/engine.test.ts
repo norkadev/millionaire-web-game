@@ -17,6 +17,16 @@ import {
   sanitizeSourceUrl,
   validateGeneratedQuestions,
 } from './customDeck';
+import {
+  TTS_COOLDOWN_MS,
+  buildHostQuestionScript,
+  buildHostWrongFeedbackScript,
+  cleanSpeechText,
+  getVoiceCooldownDurationMs,
+  isVoiceCooldownActive,
+  parseVoiceAnswer,
+  wrapPcmInWav,
+} from './voice';
 import { CATEGORIES, QUESTIONS_BY_TOPIC, TOPICS } from './questions';
 
 test('prize ladder has 10 ascending rungs with 3 safety milestones', () => {
@@ -190,6 +200,70 @@ test('isBuiltinTrack matches the 9 curated tracks case-insensitively and exclude
   assert.equal(isBuiltinTrack('Cooking', 'Italian Pasta'), false);
   assert.equal(isBuiltinTrack('General', 'Java'), false);
 });
+
+test('parseVoiceAnswer recognizes Spanish and English option commands and ignores noise', () => {
+  assert.equal(parseVoiceAnswer('Opción A'), 0);
+  assert.equal(parseVoiceAnswer('la B'), 1);
+  assert.equal(parseVoiceAnswer('C'), 2);
+  assert.equal(parseVoiceAnswer('D'), 3);
+  assert.equal(parseVoiceAnswer('Elijo la letra D'), 3);
+  assert.equal(parseVoiceAnswer('respuesta c'), 2);
+  assert.equal(parseVoiceAnswer('la ve'), 1);
+  assert.equal(parseVoiceAnswer('option a'), 0);
+  assert.equal(parseVoiceAnswer('me parece que es la b'), 1);
+  assert.equal(parseVoiceAnswer('no sé la respuesta'), null);
+  assert.equal(parseVoiceAnswer('necesito ayuda de un amigo'), null);
+  assert.equal(parseVoiceAnswer(''), null);
+});
+
+test('cleanSpeechText and host script builders format concise brisk Spanish TTS scripts cleanly', () => {
+  assert.equal(cleanSpeechText('Usa `DbContext` con   `async/await`'), 'Usa DbContext con async/await');
+  const q = QUESTIONS_BY_TOPIC.java[0];
+  const questionScript = buildHostQuestionScript(q, 1, 'es', [0, 3]);
+  assert.ok(questionScript.includes('Pregunta 1:'));
+  assert.ok(!questionScript.includes('`'));
+  assert.ok(!questionScript.includes('A:'));
+  assert.ok(questionScript.includes('B:'));
+  assert.ok(questionScript.includes('C:'));
+  assert.ok(!questionScript.includes('D:'));
+  assert.ok(questionScript.endsWith('¿Tu respuesta?'));
+
+  const wrongScript = buildHostWrongFeedbackScript(q, 'es');
+  assert.ok(wrongScript.startsWith('Incorrecto. La correcta era la '));
+  assert.ok(wrongScript.includes(cleanSpeechText(q.explanation.es)));
+});
+
+test('wrapPcmInWav emits a valid 44-byte RIFF/WAVE header around raw PCM samples', () => {
+  const pcm = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+  const wav = wrapPcmInWav(pcm, 24000, 1, 16);
+  assert.equal(wav.byteLength, 44 + pcm.byteLength);
+  const ascii = (start: number, len: number) => String.fromCharCode(...wav.slice(start, start + len));
+  assert.equal(ascii(0, 4), 'RIFF');
+  assert.equal(ascii(8, 4), 'WAVE');
+  assert.equal(ascii(12, 4), 'fmt ');
+  assert.equal(ascii(36, 4), 'data');
+  const view = new DataView(wav.buffer);
+  assert.equal(view.getUint32(24, true), 24000);
+  assert.equal(view.getUint16(22, true), 1);
+  assert.equal(view.getUint16(34, true), 16);
+  assert.equal(view.getUint32(40, true), 8);
+});
+
+test('voice cooldown helpers trigger 1-hour cooldown only on 429 and 403', () => {
+  assert.equal(getVoiceCooldownDurationMs(429), TTS_COOLDOWN_MS);
+  assert.equal(getVoiceCooldownDurationMs(403), TTS_COOLDOWN_MS);
+  assert.equal(getVoiceCooldownDurationMs(503), 0);
+  assert.equal(getVoiceCooldownDurationMs(504), 0);
+  assert.equal(getVoiceCooldownDurationMs(502), 0);
+  assert.equal(getVoiceCooldownDurationMs(500), 0);
+
+  const now = 1_700_000_000_000;
+  assert.equal(isVoiceCooldownActive(null, now), false);
+  assert.equal(isVoiceCooldownActive(now - 1, now), false);
+  assert.equal(isVoiceCooldownActive(now, now), false);
+  assert.equal(isVoiceCooldownActive(now + 1000, now), true);
+});
+
 
 
 

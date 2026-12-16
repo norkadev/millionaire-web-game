@@ -16,6 +16,9 @@ import {
 } from './game/audio';
 import { buildTopicGlyph, resolveCustomCategoryLabel } from './game/customDeck';
 import { CATEGORIES, TOPICS } from './game/questions';
+import { buildHostQuestionScript, buildHostWrongFeedbackScript } from './game/voice';
+import { useIntroAudio } from './hooks/useIntroAudio';
+import { useVoiceInterviewer } from './hooks/useVoiceInterviewer';
 import type {
   AnswerPhase,
   AudiencePollResult,
@@ -105,16 +108,16 @@ function localizeGenerationError(
   switch (code) {
     case 'MISSING_API_KEY':
       return language === 'en'
-        ? 'GEMINI_API_KEY is not configured. Add it in Settings > Secrets to generate topics.'
-        : 'GEMINI_API_KEY no está configurada. Agrégala en Settings > Secrets para generar temas.';
+        ? 'The question service is not configured yet. Please add an API key on the server.'
+        : 'El servicio de preguntas aún no está configurado. Agrega una clave de API en el servidor.';
     case 'API_KEY_INVALID':
       return language === 'en'
-        ? 'API key was rejected. Please verify your key in Settings > Secrets.'
-        : 'La clave de API fue rechazada. Verifica tu clave en Settings > Secrets.';
+        ? 'Configured API keys were rejected. Please verify your server environment variables.'
+        : 'Las claves de API configuradas fueron rechazadas. Verifica tus variables de entorno en el servidor.';
     case 'QUOTA_EXCEEDED':
       return language === 'en'
-        ? 'Rate limit or quota reached. Please wait a moment and try again.'
-        : 'Se alcanzó el límite de solicitudes o cuota. Espera un momento e inténtalo de nuevo.';
+        ? 'Rate limit or quota reached across available providers. Please wait a moment and try again.'
+        : 'Se alcanzó el límite de solicitudes o cuota en los proveedores disponibles. Espera un momento e inténtalo de nuevo.';
     case 'UNSAFE_TOPIC':
       return (
         serverMessage ||
@@ -190,6 +193,11 @@ export default function App() {
   const lockTimerRef = useRef<number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const autostartDoneRef = useRef<boolean>(false);
+
+  const introAudio = useIntroAudio({
+    language: profile.language,
+    muted: profile.muted,
+  });
 
   const currentQuestion: QuestionItem | null =
     activeQuestions && activeQuestions.length > 0 ? (activeQuestions[step - 1] ?? activeQuestions[0]) : null;
@@ -308,6 +316,10 @@ export default function App() {
 
         const payload = (await response.json().catch(() => ({}))) as {
           questions?: QuestionItem[];
+          provider?: string;
+          model?: string;
+          usedFallback?: boolean;
+          fallbackFrom?: string | null;
           error?: string;
           code?: string;
         };
@@ -324,6 +336,18 @@ export default function App() {
           setGenerationError(localizeGenerationError(payload.code, fallbackMsg, profile.language));
           setIsGenerating(false);
           return;
+        }
+
+        if (payload.provider) {
+          const label = payload.usedFallback
+            ? `[questions] fallback activo (${payload.fallbackFrom ?? 'primary'} -> ${payload.provider})`
+            : `[questions] proveedor activo (${payload.provider})`;
+          console.info(label, {
+            provider: payload.provider,
+            model: payload.model,
+            usedFallback: Boolean(payload.usedFallback),
+            fallbackFrom: payload.fallbackFrom ?? null,
+          });
         }
 
         setActiveQuestions(payload.questions);
@@ -356,6 +380,7 @@ export default function App() {
 
   const startGame = useCallback(() => {
     clearPendingTimer();
+    introAudio.stopIntro();
     const safeName = profile.playerName.trim() || 'norkadev';
     if (safeName !== profile.playerName) {
       setProfile((prev) => ({ ...prev, playerName: safeName }));
@@ -405,6 +430,7 @@ export default function App() {
     clearPendingTimer,
     customCategoryInput,
     customTopicInput,
+    introAudio.stopIntro,
     isCustomCategory,
     isCustomTopic,
     profile.language,
@@ -487,11 +513,28 @@ export default function App() {
     [customTopicMeta, isCustomTopic, lifelines, profile.playerName, profile.unlockedBadges, selectedTopic, step]
   );
 
+  const selectOptionRef = useRef<(index: number) => void>(() => {});
+  const lastSpokenQuestionRef = useRef<string | null>(null);
+  const lastSpokenWrongRef = useRef<string | null>(null);
+
+  const canListenByVoice =
+    phase === 'playing' && answerPhase === 'idle' && !isGenerating && !generationError && currentQuestion !== null;
+
+  const voice = useVoiceInterviewer({
+    language: profile.language,
+    canListen: canListenByVoice,
+    eliminatedIndices,
+    onAnswerRecognized: (optionIndex) => {
+      selectOptionRef.current(optionIndex);
+    },
+  });
+
   const handleSelectOption = useCallback(
     (index: number) => {
       if (phase !== 'playing' || answerPhase !== 'idle' || isGenerating || generationError || !currentQuestion) return;
       if (eliminatedIndices.includes(index)) return;
 
+      voice.stopAll();
       setSelectedIndex(index);
       setAnswerPhase('locked');
       playLockInSound(profile.muted);
@@ -519,8 +562,10 @@ export default function App() {
         lockTimerRef.current = null;
       }, 480);
     },
-    [answerPhase, currentQuestion, eliminatedIndices, generationError, isGenerating, phase, profile.muted, step, streak]
+    [answerPhase, currentQuestion, eliminatedIndices, generationError, isGenerating, phase, profile.muted, step, streak, voice]
   );
+
+  selectOptionRef.current = handleSelectOption;
 
   const handleNextQuestion = useCallback(() => {
     if (phase !== 'playing' || answerPhase !== 'revealed' || !currentQuestion) return;
@@ -568,13 +613,94 @@ export default function App() {
   const handleLeaveGame = useCallback(() => {
     clearPendingTimer();
     abortPendingGeneration();
+    voice.stopAll();
+    voice.clearVoiceNotice();
+    lastSpokenQuestionRef.current = null;
+    lastSpokenWrongRef.current = null;
     setIsGenerating(false);
     setGenerationError(null);
     setGenerationErrorCode(null);
     setPhase('title');
     setAnswerPhase('idle');
     setSelectedIndex(null);
-  }, [abortPendingGeneration, clearPendingTimer]);
+  }, [abortPendingGeneration, clearPendingTimer, voice]);
+
+  // Reset spoken tracking whenever voice mode is turned off or player leaves playing
+  useEffect(() => {
+    if (!voice.voiceEnabled || phase !== 'playing') {
+      lastSpokenQuestionRef.current = null;
+      lastSpokenWrongRef.current = null;
+    }
+    if (phase !== 'playing') {
+      voice.stopAll();
+    }
+  }, [phase, voice.voiceEnabled, voice.stopAll]);
+
+  // Auto-read each new question + options A-D, then listen for the player's answer
+  useEffect(() => {
+    if (
+      !voice.voiceEnabled ||
+      phase !== 'playing' ||
+      isGenerating ||
+      generationError ||
+      !currentQuestion ||
+      answerPhase !== 'idle'
+    ) {
+      return;
+    }
+    const key = `${runSalt}-${step}`;
+    if (lastSpokenQuestionRef.current === key) return;
+    lastSpokenQuestionRef.current = key;
+    const script = buildHostQuestionScript(currentQuestion, step, profile.language, eliminatedIndices);
+    void voice.speakAndMaybeListen(script, 'question', true);
+  }, [
+    answerPhase,
+    currentQuestion,
+    eliminatedIndices,
+    generationError,
+    isGenerating,
+    phase,
+    profile.language,
+    runSalt,
+    step,
+    voice.speakAndMaybeListen,
+    voice.voiceEnabled,
+  ]);
+
+  // Auto-read dramatic technical feedback when the player misses a question
+  useEffect(() => {
+    if (
+      !voice.voiceEnabled ||
+      phase !== 'playing' ||
+      !currentQuestion ||
+      answerPhase !== 'revealed' ||
+      selectedIndex === null ||
+      selectedIndex === currentQuestion.correctIndex
+    ) {
+      return;
+    }
+    const wrongKey = `${runSalt}-${step}-wrong`;
+    if (lastSpokenWrongRef.current === wrongKey) return;
+    lastSpokenWrongRef.current = wrongKey;
+    const script = buildHostWrongFeedbackScript(currentQuestion, profile.language);
+    void voice.speakAndMaybeListen(script, 'feedback', false);
+  }, [
+    answerPhase,
+    currentQuestion,
+    phase,
+    profile.language,
+    runSalt,
+    selectedIndex,
+    step,
+    voice.speakAndMaybeListen,
+    voice.voiceEnabled,
+  ]);
+
+  const handleReplayQuestion = useCallback(() => {
+    if (!currentQuestion || !voice.voiceEnabled) return;
+    const script = buildHostQuestionScript(currentQuestion, step, profile.language, eliminatedIndices);
+    void voice.speakAndMaybeListen(script, 'question', true);
+  }, [currentQuestion, eliminatedIndices, profile.language, step, voice]);
 
   const toggleLanguage = useCallback(() => {
     setProfile((prev) => ({ ...prev, language: prev.language === 'en' ? 'es' : 'en' }));
@@ -681,6 +807,7 @@ export default function App() {
           language={profile.language}
           theme={profile.theme}
           muted={profile.muted}
+          isPlayingIntro={introAudio.isPlayingIntro}
           onNameChange={handleNameChange}
           onCategoryChange={handleCategoryChange}
           onSelectCustomCategory={handleSelectCustomCategory}
@@ -689,6 +816,7 @@ export default function App() {
           onSelectCustomMode={handleSelectCustomMode}
           onCustomTopicChange={handleCustomTopicChange}
           onStart={startGame}
+          onToggleIntro={introAudio.toggleIntro}
           onToggleLanguage={toggleLanguage}
           onToggleTheme={toggleTheme}
           onToggleMute={toggleMute}
@@ -705,6 +833,9 @@ export default function App() {
             badgeCount={profile.unlockedBadges.length}
             showLeave={phase === 'playing'}
             showLanguageToggle={phase !== 'playing'}
+            showVoiceToggle={phase === 'playing' && !voice.isVoiceUnavailable}
+            voiceEnabled={voice.voiceEnabled}
+            onToggleVoice={voice.toggleVoice}
             onToggleLanguage={toggleLanguage}
             onToggleTheme={toggleTheme}
             onToggleMute={toggleMute}
@@ -730,6 +861,12 @@ export default function App() {
               loadError={generationError}
               loadErrorCode={generationErrorCode}
               canRetry={!isPolicyErrorCode(generationErrorCode)}
+              voiceEnabled={voice.voiceEnabled}
+              voiceStatus={voice.voiceStatus}
+              lastTranscript={voice.lastTranscript}
+              voiceNotice={voice.voiceNotice}
+              onToggleManualListen={voice.toggleManualListen}
+              onReplayQuestion={handleReplayQuestion}
               onRetry={handleRetryGeneration}
               onBackToSetup={handleLeaveGame}
               onSelectOption={handleSelectOption}

@@ -1,0 +1,211 @@
+import {
+  assertScreeningAllowed,
+  buildGenerationPrompts,
+  buildScreeningPrompts,
+  extractJsonPayload,
+  unwrapQuestionsPayload,
+} from '../prompts.js';
+import {
+  ProviderError,
+  type GenerateQuestionsInput,
+  type ProviderErrorCode,
+  type ProviderId,
+  type QuestionProvider,
+  type ScreeningInput,
+} from '../types.js';
+
+export interface OpenAICompatibleConfig {
+  id: Exclude<ProviderId, 'gemini'>;
+  endpointUrl: string;
+  apiKey: string;
+  model: string;
+  extraHeaders?: Record<string, string>;
+  supportsJsonObjectMode?: boolean;
+}
+
+interface ChatCompletionResponse {
+  choices?: Array<{
+    message?: {
+      content?: string | Array<{ type?: string; text?: string }>;
+    };
+  }>;
+  error?: {
+    message?: string;
+    code?: string | number;
+  };
+}
+
+function mapHttpStatusToErrorCode(status: number, message: string): ProviderErrorCode {
+  if (status === 429 || /rate.?limit|quota|insufficient.?quota/i.test(message)) {
+    return 'QUOTA_EXCEEDED';
+  }
+  if (status === 401 || status === 403) {
+    return 'API_KEY_INVALID';
+  }
+  if (status === 504 || /timeout|timed out/i.test(message)) {
+    return 'TIMEOUT';
+  }
+  if (status === 502 || status === 503 || status === 529) {
+    return 'MODEL_BUSY';
+  }
+  return 'PROVIDER_ERROR';
+}
+
+function extractAssistantText(payload: ChatCompletionResponse): string {
+  const content = payload.choices?.[0]?.message?.content;
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => (part && typeof part.text === 'string' ? part.text : ''))
+      .join('\n')
+      .trim();
+  }
+  return '';
+}
+
+export class OpenAICompatibleProvider implements QuestionProvider {
+  readonly id: Exclude<ProviderId, 'gemini'>;
+  readonly model: string;
+  private readonly config: OpenAICompatibleConfig;
+
+  constructor(config: OpenAICompatibleConfig) {
+    this.id = config.id;
+    this.model = config.model;
+    this.config = config;
+  }
+
+  private async postChatCompletion(
+    systemInstruction: string,
+    userPrompt: string,
+    options: {
+      timeoutMs: number;
+      temperature: number;
+      maxTokens?: number;
+      useJsonObjectMode: boolean;
+    }
+  ): Promise<string> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), options.timeoutMs);
+
+    try {
+      const body: Record<string, unknown> = {
+        model: this.model,
+        messages: [
+          { role: 'system', content: systemInstruction },
+          { role: 'user', content: userPrompt },
+        ],
+        temperature: options.temperature,
+      };
+      if (options.maxTokens) {
+        body.max_tokens = options.maxTokens;
+      }
+      if (options.useJsonObjectMode) {
+        body.response_format = { type: 'json_object' };
+      }
+
+      const res = await fetch(this.config.endpointUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${this.config.apiKey}`,
+          'Content-Type': 'application/json',
+          ...(this.config.extraHeaders ?? {}),
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+
+      const rawBody = await res.text();
+      if (!res.ok) {
+        let upstreamMsg = '';
+        try {
+          const parsedErr = JSON.parse(rawBody) as ChatCompletionResponse;
+          upstreamMsg = typeof parsedErr.error?.message === 'string' ? parsedErr.error.message : '';
+        } catch {
+          upstreamMsg = rawBody.slice(0, 180);
+        }
+
+        // Some free-tier models reject strict `response_format` with 400; retry
+        // once without it relying on our explicit JSON prompt instructions.
+        if (
+          res.status === 400 &&
+          options.useJsonObjectMode &&
+          /response_format|json_object|not supported|json_validate_failed|failed to (?:validate|generate) json/i.test(
+            upstreamMsg
+          )
+        ) {
+          return this.postChatCompletion(systemInstruction, userPrompt, {
+            ...options,
+            useJsonObjectMode: false,
+          });
+        }
+
+        const code = mapHttpStatusToErrorCode(res.status, upstreamMsg);
+        throw new ProviderError(this.id, code, `Upstream HTTP ${res.status}`, {
+          status: res.status,
+          retryable: true,
+        });
+      }
+
+      const parsed = JSON.parse(rawBody) as ChatCompletionResponse;
+      const text = extractAssistantText(parsed).trim();
+      if (!text) {
+        throw new ProviderError(this.id, 'INVALID_OUTPUT', 'Empty response from provider.', {
+          status: 502,
+          retryable: true,
+        });
+      }
+      return text;
+    } catch (err) {
+      if (err instanceof ProviderError) throw err;
+      if (err instanceof Error && err.name === 'AbortError') {
+        throw new ProviderError(this.id, 'TIMEOUT', 'Provider request timed out.', {
+          status: 504,
+          retryable: true,
+        });
+      }
+      throw new ProviderError(this.id, 'PROVIDER_ERROR', 'Provider network request failed.', {
+        status: 502,
+        retryable: true,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async screenTopic(input: ScreeningInput): Promise<void> {
+    const { systemInstruction, userPrompt } = buildScreeningPrompts(
+      input.category,
+      input.topic,
+      input.language
+    );
+
+    const text = await this.postChatCompletion(systemInstruction, userPrompt, {
+      timeoutMs: input.timeoutMs,
+      temperature: 0,
+      maxTokens: 500,
+      useJsonObjectMode: this.config.supportsJsonObjectMode ?? true,
+    });
+
+    assertScreeningAllowed(text, input.language);
+  }
+
+  async generateQuestions(input: GenerateQuestionsInput): Promise<unknown> {
+    const { systemInstruction, userPrompt } = buildGenerationPrompts(
+      input.category,
+      input.topic,
+      input.language,
+      input.runSeed,
+      input.focusAngle,
+      { wrapInQuestionsObject: true }
+    );
+
+    const text = await this.postChatCompletion(systemInstruction, userPrompt, {
+      timeoutMs: input.timeoutMs,
+      temperature: 0.7,
+      maxTokens: 4096,
+      useJsonObjectMode: this.config.supportsJsonObjectMode ?? true,
+    });
+
+    return unwrapQuestionsPayload(extractJsonPayload(text));
+  }
+}

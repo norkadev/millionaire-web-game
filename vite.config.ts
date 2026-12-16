@@ -17,37 +17,53 @@ export default defineConfig(({ mode }) => {
         apply: 'serve',
         configureServer(server) {
           const env = loadEnv(mode, process.cwd(), '');
-          if (!process.env.GEMINI_API_KEY && env.GEMINI_API_KEY) {
-            process.env.GEMINI_API_KEY = env.GEMINI_API_KEY;
+          const serverEnvKeys = [
+            'GEMINI_API_KEY',
+            'GEMINI_MODEL',
+            'GROQ_API_KEY',
+            'GROQ_MODEL',
+            'OPENROUTER_API_KEY',
+            'OPENROUTER_MODEL',
+            'APP_URL',
+          ];
+          for (const key of serverEnvKeys) {
+            if (!process.env[key] && env[key]) {
+              process.env[key] = env[key];
+            }
           }
 
-          server.middlewares.use(
-            '/api/questions/generate',
-            async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
-              if (req.url && req.url !== '/' && !req.url.startsWith('/?')) {
-                next();
-                return;
-              }
-              try {
-                const mod = (await server.ssrLoadModule('/api/questions/generate.ts')) as {
-                  default: (r: IncomingMessage, s: ServerResponse) => Promise<void>;
-                };
-                await mod.default(req, res);
-              } catch (err) {
-                console.error('[vite-dev-api]', err);
-                if (!res.headersSent) {
-                  res.statusCode = 500;
-                  res.setHeader('Content-Type', 'application/json; charset=utf-8');
-                  res.end(
-                    JSON.stringify({
-                      error: 'Could not load serverless handler in dev mode.',
-                      code: 'GENERATION_FAILED',
-                    })
-                  );
+          const mountHandler = (routePath: string, modulePath: string) => {
+            server.middlewares.use(
+              routePath,
+              async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
+                if (req.url && req.url !== '/' && !req.url.startsWith('/?')) {
+                  next();
+                  return;
+                }
+                try {
+                  const mod = (await server.ssrLoadModule(modulePath)) as {
+                    default: (r: IncomingMessage, s: ServerResponse) => Promise<void>;
+                  };
+                  await mod.default(req, res);
+                } catch (err) {
+                  console.error(`[vite-dev-api:${routePath}]`, err);
+                  if (!res.headersSent) {
+                    res.statusCode = 500;
+                    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+                    res.end(
+                      JSON.stringify({
+                        error: 'Could not load serverless handler in dev mode.',
+                        code: 'HANDLER_LOAD_FAILED',
+                      })
+                    );
+                  }
                 }
               }
-            }
-          );
+            );
+          };
+
+          mountHandler('/api/questions/generate', '/api/questions/generate.ts');
+          mountHandler('/api/tts', '/api/tts.ts');
         },
       },
       // Copies src/assets into dist/ so root-relative URLs like
