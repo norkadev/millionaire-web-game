@@ -9,7 +9,6 @@ export const DIFFICULTY_LABELS: Record<DifficultyLevel, Record<Language, string>
 const EN = {
   common: {
     brand: 'Interview Millionaire',
-    footer: 'Interview Millionaire · Technical practice studio by norkadev',
     footerPrefix: 'Interview Millionaire · Technical practice studio by ',
     unmute: 'Unmute sound effects',
     mute: 'Mute sound effects',
@@ -160,7 +159,6 @@ export type AppMessages = typeof EN;
 const ES: AppMessages = {
   common: {
     brand: 'Interview Millionaire',
-    footer: 'Interview Millionaire · Estudio de práctica técnica por norkadev',
     footerPrefix: 'Interview Millionaire · Estudio de práctica técnica por ',
     unmute: 'Activar sonido',
     mute: 'Silenciar sonido',

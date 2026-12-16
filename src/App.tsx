@@ -33,6 +33,7 @@ import { GameScreen } from './components/GameScreen';
 import { StudioBackdrop } from './components/StudioBackdrop';
 import { SummaryScreen } from './components/SummaryScreen';
 import { TitleScreen } from './components/TitleScreen';
+import { AppFooter } from './components/shared/AppFooter';
 
 function fireCelebration(intensity: 'milestone' | 'victory'): void {
   if (typeof window === 'undefined') return;
@@ -466,8 +467,6 @@ export default function App() {
     onNextQuestion: handleNextQuestion,
   });
 
-  const footerText = getMessages(profile.language).common.footer;
-
   return (
     <div className="relative flex min-h-screen flex-col">
       <StudioBackdrop />
@@ -574,9 +573,7 @@ export default function App() {
             />
           )}
 
-          <footer className="mx-auto w-full max-w-7xl border-t border-slate-900/8 px-4 py-4 text-center text-xs text-slate-500 sm:px-6 lg:px-8 dark:border-white/8 dark:text-slate-400">
-            {footerText}
-          </footer>
+          <AppFooter language={profile.language} />
         </>
       )}
     </div>
