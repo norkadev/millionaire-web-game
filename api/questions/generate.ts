@@ -17,6 +17,7 @@ import {
 import {
   AllProvidersFailedError,
   consolidateFallbackError,
+  defaultCircuitBreaker,
   runWithFallback,
 } from '../_lib/llm/orchestrator.js';
 import { FOCUS_ANGLES } from '../_lib/llm/prompts.js';
@@ -29,8 +30,10 @@ import {
 } from '../_lib/llm/types.js';
 
 const MAX_BODY_BYTES = 16 * 1024;
-const SCREEN_TIMEOUT_MS = 6_000;
-const GENERATE_TIMEOUT_MS = 16_000;
+const TOTAL_DEADLINE_MS = 28_000;
+const SCREEN_TIMEOUT_MS = 5_000;
+const GENERATE_TIMEOUT_MS = 14_000;
+const OPENROUTER_GENERATE_TIMEOUT_MS = 12_000;
 
 export default async function handler(req: NodeRequest, res: ServerResponse): Promise<void> {
   if (!ensurePostMethod(req, res)) return;
@@ -66,44 +69,64 @@ export default async function handler(req: NodeRequest, res: ServerResponse): Pr
     }
 
     const failedProviders = new Set<ProviderId>();
+    const deadlineAt = Date.now() + TOTAL_DEADLINE_MS;
 
     // Layer 2: Safety & appropriateness screening with automatic fallback on
     // provider outages (policy rejections halt the chain immediately).
     if (!isBuiltinTrack(category, topic)) {
       await runWithFallback(
         providers,
-        (provider) =>
-          provider.screenTopic({
+        (provider, remainingMs) => {
+          const timeoutMs =
+            remainingMs !== undefined
+              ? Math.min(SCREEN_TIMEOUT_MS, remainingMs)
+              : SCREEN_TIMEOUT_MS;
+          return provider.screenTopic({
             category,
             topic,
             language,
-            timeoutMs: SCREEN_TIMEOUT_MS,
-          }),
-        { stage: 'screen', failedProviders }
+            timeoutMs,
+          });
+        },
+        {
+          stage: 'screen',
+          failedProviders,
+          deadlineAt,
+          circuitBreaker: defaultCircuitBreaker,
+        }
       );
     }
 
     // Layer 3: Always generate 10 fresh randomized questions using the first
-    // healthy provider in the configured fallback chain.
+    // healthy provider in the configured fallback chain within the shared deadline.
     const topicSlug = toTopicSlug(topic);
     const runSeed = crypto.randomUUID().slice(0, 8);
     const focusAngle = FOCUS_ANGLES[crypto.randomInt(0, FOCUS_ANGLES.length)];
 
     const result = await runWithFallback(
       providers,
-      async (provider) => {
+      async (provider, remainingMs) => {
+        const providerCap =
+          provider.id === 'openrouter' ? OPENROUTER_GENERATE_TIMEOUT_MS : GENERATE_TIMEOUT_MS;
+        const timeoutMs =
+          remainingMs !== undefined ? Math.min(providerCap, remainingMs) : providerCap;
         const rawQuestions = await provider.generateQuestions({
           category,
           topic,
           topicSlug,
           language,
-          timeoutMs: GENERATE_TIMEOUT_MS,
+          timeoutMs,
           runSeed,
           focusAngle,
         });
         return validateGeneratedQuestions(rawQuestions, topicSlug);
       },
-      { stage: 'generate', failedProviders }
+      {
+        stage: 'generate',
+        failedProviders,
+        deadlineAt,
+        circuitBreaker: defaultCircuitBreaker,
+      }
     );
 
     console.info(

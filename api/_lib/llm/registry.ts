@@ -41,12 +41,15 @@ const PROVIDER_CHAIN: ProviderFactoryEntry[] = [
     create: (env) => {
       const apiKey = env.GROQ_API_KEY?.trim();
       if (!apiKey) return null;
+      const model = env.GROQ_MODEL?.trim() || DEFAULT_MODELS.groq;
       return new OpenAICompatibleProvider({
         id: 'groq',
         endpointUrl: FIXED_ENDPOINTS.groq,
         apiKey,
-        model: env.GROQ_MODEL?.trim() || DEFAULT_MODELS.groq,
+        model,
         supportsJsonObjectMode: true,
+        generateMaxTokens: 8192,
+        reasoningEffort: /gpt-oss/i.test(model) ? 'low' : undefined,
       });
     },
   },

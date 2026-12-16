@@ -21,10 +21,13 @@ export interface OpenAICompatibleConfig {
   model: string;
   extraHeaders?: Record<string, string>;
   supportsJsonObjectMode?: boolean;
+  reasoningEffort?: 'low' | 'medium' | 'high';
+  generateMaxTokens?: number;
 }
 
 interface ChatCompletionResponse {
   choices?: Array<{
+    finish_reason?: string | null;
     message?: {
       content?: string | Array<{ type?: string; text?: string }>;
     };
@@ -82,8 +85,9 @@ export class OpenAICompatibleProvider implements QuestionProvider {
       temperature: number;
       maxTokens?: number;
       useJsonObjectMode: boolean;
+      reasoningEffort?: 'low' | 'medium' | 'high';
     }
-  ): Promise<string> {
+  ): Promise<{ text: string; finishReason: string | null }> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), options.timeoutMs);
 
@@ -98,6 +102,9 @@ export class OpenAICompatibleProvider implements QuestionProvider {
       };
       if (options.maxTokens) {
         body.max_tokens = options.maxTokens;
+      }
+      if (options.reasoningEffort) {
+        body.reasoning_effort = options.reasoningEffort;
       }
       if (options.useJsonObjectMode) {
         body.response_format = { type: 'json_object' };
@@ -147,14 +154,20 @@ export class OpenAICompatibleProvider implements QuestionProvider {
       }
 
       const parsed = JSON.parse(rawBody) as ChatCompletionResponse;
+      const rawFinishReason = parsed.choices?.[0]?.finish_reason;
+      const finishReason =
+        typeof rawFinishReason === 'string' && rawFinishReason.trim()
+          ? rawFinishReason.trim().slice(0, 32)
+          : null;
       const text = extractAssistantText(parsed).trim();
       if (!text) {
         throw new ProviderError(this.id, 'INVALID_OUTPUT', 'Empty response from provider.', {
           status: 502,
           retryable: true,
+          detail: finishReason ? `empty_content(finish=${finishReason})` : 'empty_content',
         });
       }
-      return text;
+      return { text, finishReason };
     } catch (err) {
       if (err instanceof ProviderError) throw err;
       if (err instanceof Error && err.name === 'AbortError') {
@@ -179,11 +192,12 @@ export class OpenAICompatibleProvider implements QuestionProvider {
       input.language
     );
 
-    const text = await this.postChatCompletion(systemInstruction, userPrompt, {
+    const { text } = await this.postChatCompletion(systemInstruction, userPrompt, {
       timeoutMs: input.timeoutMs,
       temperature: 0,
       maxTokens: 500,
       useJsonObjectMode: this.config.supportsJsonObjectMode ?? true,
+      reasoningEffort: this.config.reasoningEffort,
     });
 
     assertScreeningAllowed(text, input.language);
@@ -199,13 +213,30 @@ export class OpenAICompatibleProvider implements QuestionProvider {
       { wrapInQuestionsObject: true }
     );
 
-    const text = await this.postChatCompletion(systemInstruction, userPrompt, {
+    const { text, finishReason } = await this.postChatCompletion(systemInstruction, userPrompt, {
       timeoutMs: input.timeoutMs,
       temperature: 0.7,
-      maxTokens: 4096,
+      maxTokens: this.config.generateMaxTokens ?? 4096,
       useJsonObjectMode: this.config.supportsJsonObjectMode ?? true,
+      reasoningEffort: this.config.reasoningEffort,
     });
 
-    return unwrapQuestionsPayload(extractJsonPayload(text));
+    try {
+      return unwrapQuestionsPayload(extractJsonPayload(text));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      const base =
+        finishReason === 'length'
+          ? 'truncated_json'
+          : /expected a JSON array/i.test(msg)
+            ? 'missing_questions_array'
+            : 'invalid_json';
+      const detail = finishReason ? `${base}(finish=${finishReason})` : base;
+      throw new ProviderError(this.id, 'INVALID_OUTPUT', 'Provider returned invalid JSON output.', {
+        status: 502,
+        retryable: true,
+        detail,
+      });
+    }
   }
 }

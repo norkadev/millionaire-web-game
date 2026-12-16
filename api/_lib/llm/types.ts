@@ -42,6 +42,7 @@ export interface ProviderAttempt {
   ok: boolean;
   durationMs: number;
   errorCode?: ProviderErrorCode;
+  detail?: string;
 }
 
 export class TopicPolicyError extends Error {
@@ -59,12 +60,13 @@ export class ProviderError extends Error {
   readonly code: ProviderErrorCode;
   readonly status?: number;
   readonly retryable: boolean;
+  readonly detail?: string;
 
   constructor(
     providerId: ProviderId,
     code: ProviderErrorCode,
     message: string,
-    options?: { status?: number; retryable?: boolean }
+    options?: { status?: number; retryable?: boolean; detail?: string }
   ) {
     super(message);
     this.name = 'ProviderError';
@@ -72,6 +74,7 @@ export class ProviderError extends Error {
     this.code = code;
     this.status = options?.status;
     this.retryable = options?.retryable ?? true;
+    this.detail = options?.detail;
   }
 }
 
@@ -120,9 +123,18 @@ export function classifyUpstreamError(err: unknown, providerId: ProviderId): Pro
     });
   }
   if (/JSON|Empty response|Expected 10 valid questions|Unexpected token|invalid.*output/i.test(rawMsg)) {
+    const countMatch = rawMsg.match(/Expected 10 valid questions, received (\d+)/i);
+    const detail = countMatch
+      ? `count_${countMatch[1]}_of_10`
+      : /Empty response/i.test(rawMsg)
+        ? 'empty_response'
+        : /expected a JSON array/i.test(rawMsg)
+          ? 'missing_questions_array'
+          : 'invalid_json';
     return new ProviderError(providerId, 'INVALID_OUTPUT', 'Provider returned invalid structured output.', {
       status: 502,
       retryable: true,
+      detail,
     });
   }
 

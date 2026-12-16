@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   AllProvidersFailedError,
   consolidateFallbackError,
+  ProviderCircuitBreaker,
   runWithFallback,
 } from '../../api/_lib/llm/orchestrator';
 import {
@@ -388,3 +389,170 @@ test('OpenAICompatibleProvider retries once without response_format on 400 and m
     globalThis.fetch = originalFetch;
   }
 });
+
+test('ProviderCircuitBreaker opens after consecutive outages, skips open provider, and probes half-open after cooldown', async () => {
+  let clock = 1_000;
+  const breaker = new ProviderCircuitBreaker({
+    failureThreshold: 2,
+    cooldownMs: 30_000,
+    now: () => clock,
+  });
+
+  const calls: string[] = [];
+  const gemini = makeStubProvider('gemini', 'gemini-3.5-flash-lite', {
+    generate: async () => {
+      calls.push('gemini');
+      if (clock < 31_000) {
+        throw new ProviderError('gemini', 'MODEL_BUSY', '503 unavailable');
+      }
+      return ['recovered'];
+    },
+  });
+  const groq = makeStubProvider('groq', 'openai/gpt-oss-120b', {
+    generate: async () => {
+      calls.push('groq');
+      return ['groq-ok'];
+    },
+  });
+
+  const logs: Array<Record<string, unknown>> = [];
+  const run = () =>
+    runWithFallback([gemini, groq], (p) => p.generateQuestions({
+      category: 'Tech',
+      topic: 'TS',
+      topicSlug: 'ts',
+      language: 'en',
+      timeoutMs: 1000,
+      runSeed: 'cb',
+      focusAngle: 'fundamentals',
+    }), {
+      stage: 'generate',
+      failedProviders: new Set(),
+      circuitBreaker: breaker,
+      logger: (entry) => logs.push(entry),
+    });
+
+  // 1st failure: does not trip yet
+  await run();
+  assert.equal(breaker.isOpen('gemini'), false);
+
+  // 2nd consecutive failure: trips circuit open
+  await run();
+  assert.equal(breaker.isOpen('gemini'), true);
+  assert.ok(logs.some((entry) => entry.provider === 'gemini' && entry.circuitOpen === true));
+
+  // 3rd request during cooldown: skips Gemini completely
+  calls.length = 0;
+  const skippedRes = await run();
+  assert.equal(skippedRes.providerId, 'groq');
+  assert.deepEqual(calls, ['groq']);
+
+  // After cooldown: half-open probe hits Gemini and closes circuit on success
+  clock = 32_000;
+  calls.length = 0;
+  const recoveredRes = await run();
+  assert.equal(recoveredRes.providerId, 'gemini');
+  assert.deepEqual(calls, ['gemini']);
+  assert.equal(breaker.isOpen('gemini'), false);
+});
+
+test('runWithFallback stops before starting next attempt when deadline budget is exhausted', async () => {
+  const calls: string[] = [];
+  const providers = [
+    makeStubProvider('gemini', 'gemini-3.5-flash-lite', {
+      generate: async () => {
+        calls.push('gemini');
+        throw new Error('Expected 10 valid questions, received 4.');
+      },
+    }),
+    makeStubProvider('groq', 'openai/gpt-oss-120b', {
+      generate: async () => {
+        calls.push('groq');
+        return ['should-not-run'];
+      },
+    }),
+  ];
+
+  const logs: Array<Record<string, unknown>> = [];
+  await assert.rejects(
+    () =>
+      runWithFallback(
+        providers,
+        async (p) => p.generateQuestions({
+          category: 'Tech',
+          topic: 'SQL',
+          topicSlug: 'sql',
+          language: 'es',
+          timeoutMs: 1000,
+          runSeed: 'dl',
+          focusAngle: 'fundamentals',
+        }),
+        {
+          stage: 'generate',
+          failedProviders: new Set(),
+          deadlineAt: Date.now() - 10,
+          minAttemptBudgetMs: 1_500,
+          logger: (entry) => logs.push(entry),
+        }
+      ),
+    (err: unknown) =>
+      err instanceof AllProvidersFailedError &&
+      err.attempts.some((a) => a.errorCode === 'TIMEOUT' && a.detail === 'deadline_exhausted')
+  );
+  assert.deepEqual(calls, []);
+  assert.equal(logs[0]?.detail, 'deadline_exhausted');
+});
+
+test('OpenAICompatibleProvider sends reasoningEffort/generateMaxTokens and reports truncated_json on length finish_reason', async () => {
+  const originalFetch = globalThis.fetch;
+  let capturedBody: Record<string, unknown> = {};
+
+  try {
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              finish_reason: 'length',
+              message: { content: '{"questions":[{"prompt":"Q1' },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const groq = new OpenAICompatibleProvider({
+      id: 'groq',
+      endpointUrl: 'https://api.groq.com/openai/v1/chat/completions',
+      apiKey: 'test-key',
+      model: 'openai/gpt-oss-120b',
+      reasoningEffort: 'low',
+      generateMaxTokens: 8192,
+    });
+
+    await assert.rejects(
+      () =>
+        groq.generateQuestions({
+          category: 'Tech',
+          topic: 'Rust',
+          topicSlug: 'rust',
+          language: 'es',
+          timeoutMs: 2000,
+          runSeed: 'trunc',
+          focusAngle: 'fundamentals',
+        }),
+      (err: unknown) =>
+        err instanceof ProviderError &&
+        err.code === 'INVALID_OUTPUT' &&
+        err.detail === 'truncated_json(finish=length)'
+    );
+
+    assert.equal(capturedBody.reasoning_effort, 'low');
+    assert.equal(capturedBody.max_tokens, 8192);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
