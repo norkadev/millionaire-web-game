@@ -95,8 +95,25 @@ export function extractJsonPayload(rawText: string): unknown {
     throw new Error('Empty response received from model.');
   }
 
-  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenceMatch ? fenceMatch[1].trim() : trimmed;
+  // Always try direct parsing first so valid JSON containing triple backticks
+  // inside string fields (e.g. codeSnippet/prompt) is never mangled.
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    // continue to cleanup strategies
+  }
+
+  const withoutThink = trimmed.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  if (withoutThink !== trimmed && withoutThink) {
+    try {
+      return JSON.parse(withoutThink);
+    } catch {
+      // continue to fence/span extraction
+    }
+  }
+
+  const outerFence = withoutThink.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  const candidate = outerFence ? outerFence[1].trim() : withoutThink;
 
   try {
     return JSON.parse(candidate);
@@ -123,6 +140,13 @@ export function extractJsonPayload(rawText: string): unknown {
         // try next slice
       }
     }
+
+    // Last resort: check an embedded ```json ... ``` block surrounded by prose
+    const embeddedJsonFence = withoutThink.match(/```json\s*([\s\S]*?)\s*```/i);
+    if (embeddedJsonFence) {
+      return JSON.parse(embeddedJsonFence[1].trim());
+    }
+
     throw new Error('Invalid JSON received from model.');
   }
 }

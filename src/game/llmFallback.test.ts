@@ -279,6 +279,25 @@ test('extractJsonPayload and unwrapQuestionsPayload handle arrays, objects, and 
   );
   assert.equal((fromProse as unknown[]).length, 1);
 
+  const withEmbeddedBackticks = unwrapQuestionsPayload(
+    extractJsonPayload(
+      JSON.stringify({
+        questions: [
+          {
+            prompt: 'How do you fence code in Markdown?',
+            codeSnippet: '```ts\nconst x = 1;\n```',
+          },
+        ],
+      })
+    )
+  );
+  assert.equal((withEmbeddedBackticks as unknown[]).length, 1);
+
+  const withThinkTag = unwrapQuestionsPayload(
+    extractJsonPayload('<think>drafting</think>\n{"questions":[{"prompt":"Q1"}]}')
+  );
+  assert.equal((withThinkTag as unknown[]).length, 1);
+
   assert.throws(() => unwrapQuestionsPayload({ unexpected: true }));
 });
 
@@ -546,7 +565,7 @@ test('OpenAICompatibleProvider sends reasoningEffort/generateMaxTokens and repor
       (err: unknown) =>
         err instanceof ProviderError &&
         err.code === 'INVALID_OUTPUT' &&
-        err.detail === 'truncated_json(finish=length)'
+        Boolean(err.detail?.startsWith('truncated_json(finish=length,'))
     );
 
     assert.equal(capturedBody.reasoning_effort, 'low');

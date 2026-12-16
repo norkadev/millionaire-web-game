@@ -231,7 +231,11 @@ export class OpenAICompatibleProvider implements QuestionProvider {
           : /expected a JSON array/i.test(msg)
             ? 'missing_questions_array'
             : 'invalid_json';
-      const detail = finishReason ? `${base}(finish=${finishReason})` : base;
+      const firstChar = text.slice(0, 1).replace(/[\r\n\t]/g, '');
+      const lastChar = text.slice(-1).replace(/[\r\n\t]/g, '');
+      const hasFence = text.includes('```') ? ',fence' : '';
+      const meta = `len=${text.length},ends=${firstChar || '_'}${lastChar || '_'}${hasFence}`;
+      const detail = finishReason ? `${base}(finish=${finishReason},${meta})` : `${base}(${meta})`;
       throw new ProviderError(this.id, 'INVALID_OUTPUT', 'Provider returned invalid JSON output.', {
         status: 502,
         retryable: true,
