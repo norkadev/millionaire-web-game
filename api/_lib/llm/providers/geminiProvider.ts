@@ -1,4 +1,5 @@
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { ThinkingLevel, Type } from '@google/genai';
+import { getGeminiClient } from '../../geminiClient.js';
 import {
   assertScreeningAllowed,
   buildGenerationPrompts,
@@ -13,6 +14,7 @@ import {
   type GenerateQuestionsInput,
   type QuestionProvider,
   type ScreeningInput,
+  type SupportedLanguage,
 } from '../types.js';
 
 const screeningResponseSchema = {
@@ -93,23 +95,17 @@ const quizResponseSchema = {
   },
 };
 
-let cachedClient: { key: string; client: GoogleGenAI } | null = null;
+interface GeminiSafetySnapshot {
+  promptFeedback?: { blockReason?: string };
+  candidates?: Array<{ finishReason?: string }>;
+}
 
-function getAiClient(apiKey: string): GoogleGenAI {
-  if (!cachedClient || cachedClient.key !== apiKey) {
-    cachedClient = {
-      key: apiKey,
-      client: new GoogleGenAI({
-        apiKey,
-        httpOptions: {
-          headers: {
-            'User-Agent': 'aistudio-build',
-          },
-        },
-      }),
-    };
+function assertResponseNotBlocked(response: GeminiSafetySnapshot, language: SupportedLanguage): void {
+  const blockReason = response.promptFeedback?.blockReason;
+  const finishReason = response.candidates?.[0]?.finishReason;
+  if (blockReason || finishReason === 'SAFETY' || finishReason === 'PROHIBITED_CONTENT') {
+    throw new TopicPolicyError('UNSAFE_TOPIC', defaultPolicyMessage('UNSAFE_TOPIC', language));
   }
-  return cachedClient.client;
 }
 
 export class GeminiProvider implements QuestionProvider {
@@ -131,7 +127,7 @@ export class GeminiProvider implements QuestionProvider {
   }
 
   async screenTopic(input: ScreeningInput): Promise<void> {
-    const ai = getAiClient(this.apiKey);
+    const ai = getGeminiClient(this.apiKey);
     const { systemInstruction, userPrompt } = buildScreeningPrompts(
       input.category,
       input.topic,
@@ -154,17 +150,12 @@ export class GeminiProvider implements QuestionProvider {
       'Gemini topic safety check'
     );
 
-    const blockReason = response.promptFeedback?.blockReason;
-    const finishReason = response.candidates?.[0]?.finishReason;
-    if (blockReason || finishReason === 'SAFETY' || finishReason === 'PROHIBITED_CONTENT') {
-      throw new TopicPolicyError('UNSAFE_TOPIC', defaultPolicyMessage('UNSAFE_TOPIC', input.language));
-    }
-
+    assertResponseNotBlocked(response, input.language);
     assertScreeningAllowed(response.text ?? '', input.language);
   }
 
   async generateQuestions(input: GenerateQuestionsInput): Promise<unknown> {
-    const ai = getAiClient(this.apiKey);
+    const ai = getGeminiClient(this.apiKey);
     const { systemInstruction, userPrompt } = buildGenerationPrompts(
       input.category,
       input.topic,
@@ -189,12 +180,7 @@ export class GeminiProvider implements QuestionProvider {
       'Gemini question generation'
     );
 
-    const blockReason = response.promptFeedback?.blockReason;
-    const finishReason = response.candidates?.[0]?.finishReason;
-    if (blockReason || finishReason === 'SAFETY' || finishReason === 'PROHIBITED_CONTENT') {
-      throw new TopicPolicyError('UNSAFE_TOPIC', defaultPolicyMessage('UNSAFE_TOPIC', input.language));
-    }
-
+    assertResponseNotBlocked(response, input.language);
     return unwrapQuestionsPayload(extractJsonPayload(response.text ?? ''));
   }
 }

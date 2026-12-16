@@ -1,153 +1,20 @@
-import type { IncomingMessage, ServerResponse } from 'http';
-import { GoogleGenAI } from '@google/genai';
+import type { ServerResponse } from 'http';
 import { wrapPcmInWav } from '../src/game/voice.js';
-
-type NodeRequest = IncomingMessage & {
-  body?: unknown;
-  method?: string;
-};
+import { getGeminiClient } from './_lib/geminiClient.js';
+import {
+  ensurePostMethod,
+  readJsonBody,
+  RequestBodyError,
+  sendJson,
+  type NodeRequest,
+} from './_lib/http.js';
+import { withTimeout } from './_lib/llm/types.js';
 
 const MAX_BODY_BYTES = 8 * 1024;
 const MAX_TEXT_CHARS = 1800;
 const TTS_TIMEOUT_MS = 18_000;
 const DEFAULT_VOICE = 'Kore';
 const TTS_MODEL = 'gemini-2.5-flash-preview-tts';
-
-class RequestBodyError extends Error {
-  status: number;
-  code: string;
-  constructor(status: number, code: string, message: string) {
-    super(message);
-    this.name = 'RequestBodyError';
-    this.status = status;
-    this.code = code;
-  }
-}
-
-let cachedClient: { key: string; client: GoogleGenAI } | null = null;
-
-function getAiClient(apiKey: string): GoogleGenAI {
-  if (!cachedClient || cachedClient.key !== apiKey) {
-    cachedClient = {
-      key: apiKey,
-      client: new GoogleGenAI({
-        apiKey,
-        httpOptions: {
-          headers: {
-            'User-Agent': 'aistudio-build',
-          },
-        },
-      }),
-    };
-  }
-  return cachedClient.client;
-}
-
-function sendJson(res: ServerResponse, status: number, payload: unknown): void {
-  res.statusCode = status;
-  res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-store');
-  res.end(JSON.stringify(payload));
-}
-
-async function readJsonBody(req: NodeRequest): Promise<Record<string, unknown>> {
-  if (req.body !== undefined) {
-    if (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) {
-      return req.body as Record<string, unknown>;
-    }
-    if (typeof req.body === 'string') {
-      if (Buffer.byteLength(req.body, 'utf8') > MAX_BODY_BYTES) {
-        throw new RequestBodyError(413, 'PAYLOAD_TOO_LARGE', 'Request body is too large.');
-      }
-      try {
-        const parsed = JSON.parse(req.body);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          return parsed as Record<string, unknown>;
-        }
-      } catch {
-        throw new RequestBodyError(400, 'INVALID_JSON', 'Invalid JSON body.');
-      }
-    }
-    throw new RequestBodyError(400, 'INVALID_JSON', 'Expected a JSON object.');
-  }
-
-  return new Promise<Record<string, unknown>>((resolve, reject) => {
-    let totalBytes = 0;
-    let settled = false;
-    let tooLarge = false;
-    const hardCapBytes = 128 * 1024;
-    const chunks: Buffer[] = [];
-
-    const fail = (err: RequestBodyError) => {
-      if (settled) return;
-      settled = true;
-      reject(err);
-    };
-
-    req.on('data', (chunk: Buffer | string) => {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      totalBytes += buf.length;
-      if (totalBytes > hardCapBytes) {
-        fail(new RequestBodyError(413, 'PAYLOAD_TOO_LARGE', 'Request body is too large.'));
-        req.destroy();
-        return;
-      }
-      if (totalBytes > MAX_BODY_BYTES) {
-        tooLarge = true;
-        chunks.length = 0;
-        return;
-      }
-      chunks.push(buf);
-    });
-
-    req.on('end', () => {
-      if (settled) return;
-      if (tooLarge) {
-        fail(new RequestBodyError(413, 'PAYLOAD_TOO_LARGE', 'Request body is too large.'));
-        return;
-      }
-      const raw = Buffer.concat(chunks).toString('utf8').trim();
-      if (!raw) {
-        settled = true;
-        resolve({});
-        return;
-      }
-      try {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          settled = true;
-          resolve(parsed as Record<string, unknown>);
-          return;
-        }
-        fail(new RequestBodyError(400, 'INVALID_JSON', 'Expected a JSON object.'));
-      } catch {
-        fail(new RequestBodyError(400, 'INVALID_JSON', 'Invalid JSON body.'));
-      }
-    });
-
-    req.on('error', () => {
-      fail(new RequestBodyError(400, 'INVALID_JSON', 'Could not read request body.'));
-    });
-  });
-}
-
-function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      reject(new Error(`${label} timed out after ${ms}ms`));
-    }, ms);
-    promise.then(
-      (value) => {
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (err) => {
-        clearTimeout(timer);
-        reject(err);
-      }
-    );
-  });
-}
 
 function parseSampleRate(mimeType: string | undefined): number {
   if (!mimeType) return 24000;
@@ -171,14 +38,7 @@ function buildActingPrompt(text: string, kind: 'question' | 'feedback', language
 }
 
 export default async function handler(req: NodeRequest, res: ServerResponse): Promise<void> {
-  if (req.method !== 'POST') {
-    res.setHeader('Allow', 'POST');
-    sendJson(res, 405, {
-      error: 'Method not allowed. Use POST.',
-      code: 'METHOD_NOT_ALLOWED',
-    });
-    return;
-  }
+  if (!ensurePostMethod(req, res)) return;
 
   try {
     const apiKey = process.env.GEMINI_API_KEY;
@@ -190,8 +50,11 @@ export default async function handler(req: NodeRequest, res: ServerResponse): Pr
       return;
     }
 
-    const body = await readJsonBody(req);
-    const rawText = typeof body.text === 'string' ? body.text.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '').trim() : '';
+    const body = await readJsonBody(req, { maxBytes: MAX_BODY_BYTES });
+    const rawText =
+      typeof body.text === 'string'
+        ? body.text.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '').trim()
+        : '';
     const text = rawText.slice(0, MAX_TEXT_CHARS);
     const kind: 'question' | 'feedback' = body.kind === 'feedback' ? 'feedback' : 'question';
     const language: 'en' | 'es' = body.language === 'en' ? 'en' : 'es';
@@ -205,7 +68,7 @@ export default async function handler(req: NodeRequest, res: ServerResponse): Pr
       return;
     }
 
-    const ai = getAiClient(apiKey);
+    const ai = getGeminiClient(apiKey);
     const prompt = buildActingPrompt(text, kind, language);
 
     const response = await withTimeout(

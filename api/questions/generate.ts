@@ -1,10 +1,19 @@
 import crypto from 'crypto';
-import type { IncomingMessage, ServerResponse } from 'http';
+import type { ServerResponse } from 'http';
 import {
   assessTopicInputFormat,
   isBuiltinTrack,
   validateGeneratedQuestions,
 } from '../../src/game/customDeck.js';
+import {
+  ensurePostMethod,
+  readJsonBody,
+  RequestBodyError,
+  sanitizeLabel,
+  sendJson,
+  toTopicSlug,
+  type NodeRequest,
+} from '../_lib/http.js';
 import {
   AllProvidersFailedError,
   consolidateFallbackError,
@@ -19,141 +28,17 @@ import {
   type SupportedLanguage,
 } from '../_lib/llm/types.js';
 
-type NodeRequest = IncomingMessage & {
-  body?: unknown;
-  method?: string;
-};
-
 const MAX_BODY_BYTES = 16 * 1024;
 const SCREEN_TIMEOUT_MS = 6_000;
 const GENERATE_TIMEOUT_MS = 16_000;
 
-class RequestBodyError extends Error {
-  status: number;
-  code: string;
-  constructor(status: number, code: string, message: string) {
-    super(message);
-    this.name = 'RequestBodyError';
-    this.status = status;
-    this.code = code;
-  }
-}
-
-function sendJson(res: ServerResponse, status: number, payload: unknown): void {
-  res.statusCode = status;
-  res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-store');
-  res.end(JSON.stringify(payload));
-}
-
-async function readJsonBody(req: NodeRequest): Promise<Record<string, unknown>> {
-  if (req.body !== undefined) {
-    if (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) {
-      return req.body as Record<string, unknown>;
-    }
-    if (typeof req.body === 'string') {
-      if (Buffer.byteLength(req.body, 'utf8') > MAX_BODY_BYTES) {
-        throw new RequestBodyError(413, 'PAYLOAD_TOO_LARGE', 'Request body is too large.');
-      }
-      try {
-        const parsed = JSON.parse(req.body);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          return parsed as Record<string, unknown>;
-        }
-      } catch {
-        throw new RequestBodyError(400, 'INVALID_JSON', 'Invalid JSON body.');
-      }
-    }
-    throw new RequestBodyError(400, 'INVALID_JSON', 'Expected a JSON object.');
-  }
-
-  return new Promise<Record<string, unknown>>((resolve, reject) => {
-    let totalBytes = 0;
-    let settled = false;
-    let tooLarge = false;
-    const hardCapBytes = 256 * 1024;
-    const chunks: Buffer[] = [];
-
-    const fail = (err: RequestBodyError) => {
-      if (settled) return;
-      settled = true;
-      reject(err);
-    };
-
-    req.on('data', (chunk: Buffer | string) => {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      totalBytes += buf.length;
-      if (totalBytes > hardCapBytes) {
-        fail(new RequestBodyError(413, 'PAYLOAD_TOO_LARGE', 'Request body is too large.'));
-        req.destroy();
-        return;
-      }
-      if (totalBytes > MAX_BODY_BYTES) {
-        tooLarge = true;
-        chunks.length = 0;
-        return;
-      }
-      chunks.push(buf);
-    });
-
-    req.on('end', () => {
-      if (settled) return;
-      if (tooLarge) {
-        fail(new RequestBodyError(413, 'PAYLOAD_TOO_LARGE', 'Request body is too large.'));
-        return;
-      }
-      const raw = Buffer.concat(chunks).toString('utf8').trim();
-      if (!raw) {
-        settled = true;
-        resolve({});
-        return;
-      }
-      try {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          settled = true;
-          resolve(parsed as Record<string, unknown>);
-          return;
-        }
-        fail(new RequestBodyError(400, 'INVALID_JSON', 'Expected a JSON object.'));
-      } catch {
-        fail(new RequestBodyError(400, 'INVALID_JSON', 'Invalid JSON body.'));
-      }
-    });
-
-    req.on('error', () => {
-      fail(new RequestBodyError(400, 'INVALID_JSON', 'Could not read request body.'));
-    });
-  });
-}
-
-function sanitizeLabel(input: unknown): string {
-  if (typeof input !== 'string') return '';
-  return input.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 60);
-}
-
-function toSlug(input: string): string {
-  const slug = input
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '');
-  return slug || 'custom';
-}
-
 export default async function handler(req: NodeRequest, res: ServerResponse): Promise<void> {
-  if (req.method !== 'POST') {
-    res.setHeader('Allow', 'POST');
-    sendJson(res, 405, {
-      error: 'Method not allowed. Use POST.',
-      code: 'METHOD_NOT_ALLOWED',
-    });
-    return;
-  }
+  if (!ensurePostMethod(req, res)) return;
 
   let language: SupportedLanguage = 'en';
 
   try {
-    const body = await readJsonBody(req);
+    const body = await readJsonBody(req, { maxBytes: MAX_BODY_BYTES, hardCapBytes: 256 * 1024 });
     language = body.language === 'es' ? 'es' : 'en';
     const category = sanitizeLabel(body.category);
     const topic = sanitizeLabel(body.topic);
@@ -200,7 +85,7 @@ export default async function handler(req: NodeRequest, res: ServerResponse): Pr
 
     // Layer 3: Always generate 10 fresh randomized questions using the first
     // healthy provider in the configured fallback chain.
-    const topicSlug = toSlug(topic);
+    const topicSlug = toTopicSlug(topic);
     const runSeed = crypto.randomUUID().slice(0, 8);
     const focusAngle = FOCUS_ANGLES[crypto.randomInt(0, FOCUS_ANGLES.length)];
 

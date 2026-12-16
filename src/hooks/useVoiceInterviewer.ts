@@ -6,6 +6,7 @@ import {
   isVoiceCooldownActive,
   parseVoiceAnswer,
 } from '../game/voice';
+import { getMessages } from '../i18n/messages';
 import type { Language } from '../game/types';
 
 export type VoiceStatus =
@@ -185,11 +186,7 @@ export function useVoiceInterviewer({
   const startListening = useCallback(() => {
     const Ctor = getSpeechRecognitionCtor();
     if (!Ctor) {
-      setVoiceNotice(
-        languageRef.current === 'es'
-          ? 'Tu navegador no soporta reconocimiento de voz. Puedes elegir la opción con clic o teclado (A–D).'
-          : 'Your browser does not support speech recognition. Use click or keys A–D.'
-      );
+      setVoiceNotice(getMessages(languageRef.current).voice.unsupportedRecognition);
       setVoiceStatus('paused');
       return;
     }
@@ -230,18 +227,14 @@ export function useVoiceInterviewer({
 
         if (chosenIndex === null) {
           setVoiceNotice(
-            languageRef.current === 'es'
-              ? `No reconocí una opción en "${matchedTranscript.trim()}". Di "Opción A", "La B", "C" o "D".`
-              : `Did not catch an option in "${matchedTranscript.trim()}". Say "Option A", "B", "C", or "D".`
+            getMessages(languageRef.current).voice.unrecognizedOption(matchedTranscript.trim())
           );
           return;
         }
 
         if (eliminatedRef.current.includes(chosenIndex)) {
           setVoiceNotice(
-            languageRef.current === 'es'
-              ? `La opción ${OPTION_LABELS[chosenIndex]} ya fue eliminada con 50:50. Elige otra.`
-              : `Option ${OPTION_LABELS[chosenIndex]} was eliminated by 50:50. Choose another.`
+            getMessages(languageRef.current).voice.eliminatedOption(OPTION_LABELS[chosenIndex])
           );
           return;
         }
@@ -255,11 +248,7 @@ export function useVoiceInterviewer({
       rec.onerror = (ev: BrowserSpeechErrorEvent) => {
         if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
           shouldKeepListeningRef.current = false;
-          setVoiceNotice(
-            languageRef.current === 'es'
-              ? 'Permiso de micrófono denegado. Habilítalo en tu navegador o responde con clic/teclado.'
-              : 'Microphone permission denied. Enable it in your browser or answer with click/keyboard.'
-          );
+          setVoiceNotice(getMessages(languageRef.current).voice.micDenied);
           setVoiceStatus('error');
           return;
         }
@@ -270,11 +259,7 @@ export function useVoiceInterviewer({
           // Stay gentle; onend will restart if player hasn't answered yet
           return;
         }
-        setVoiceNotice(
-          languageRef.current === 'es'
-            ? 'No se pudo escuchar el micrófono. Pulsa el ícono del micrófono para reintentar.'
-            : 'Could not listen to the microphone. Tap the mic icon to retry.'
-        );
+        setVoiceNotice(getMessages(languageRef.current).voice.micListenError);
       };
 
       rec.onend = () => {
@@ -297,11 +282,7 @@ export function useVoiceInterviewer({
     } catch {
       shouldKeepListeningRef.current = false;
       setVoiceStatus('error');
-      setVoiceNotice(
-        languageRef.current === 'es'
-          ? 'No se pudo iniciar el micrófono. Pulsa el botón de micrófono para intentarlo.'
-          : 'Could not start the microphone. Tap the mic button to try again.'
-      );
+      setVoiceNotice(getMessages(languageRef.current).voice.micStartError);
     }
   }, [stopRecognitionOnly]);
 
@@ -341,11 +322,7 @@ export function useVoiceInterviewer({
       setVoiceEnabled(false);
       setVoiceStatus('off');
       setLastTranscript('');
-      setVoiceNotice(
-        languageRef.current === 'es'
-          ? 'La voz de la presentadora no está disponible por ahora; puedes seguir jugando normalmente.'
-          : 'Host voice is unavailable right now; you can keep playing normally.'
-      );
+      setVoiceNotice(getMessages(languageRef.current).voice.cooldownNotice);
 
       console.info('[tts] silenciado por límite/clave (cooldown activo)', {
         status,
@@ -360,11 +337,7 @@ export function useVoiceInterviewer({
     (runId: number, shouldListenAfter: boolean, reason: string) => {
       if (runId !== runIdRef.current) return;
       console.info('[tts] voz no disponible temporalmente', { reason });
-      setVoiceNotice(
-        languageRef.current === 'es'
-          ? 'No se pudo reproducir la voz en este momento.'
-          : 'Could not play voice right now.'
-      );
+      setVoiceNotice(getMessages(languageRef.current).voice.transientNotice);
       if (shouldListenAfter && voiceEnabledRef.current && canListenRef.current) {
         startListening();
       } else {

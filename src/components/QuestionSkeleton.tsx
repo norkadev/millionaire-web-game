@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { OPTION_LETTERS } from '../game/engine';
 import type { Language } from '../game/types';
+import { getMessages } from '../i18n/messages';
 
 interface QuestionSkeletonProps {
   categoryLabel: string;
@@ -9,22 +10,9 @@ interface QuestionSkeletonProps {
   onCancel?: () => void;
 }
 
-const LOADING_MESSAGES = {
-  en: [
-    'Checking topic & generating 10 fresh questions…',
-    'Writing answer choices, hints, and explanations…',
-    'Balancing difficulty from Beginner to Senior…',
-  ],
-  es: [
-    'Validando el tema y generando 10 preguntas nuevas…',
-    'Redactando opciones, pistas y explicaciones…',
-    'Ajustando dificultad de Básico a Avanzado…',
-  ],
-} as const;
-
 /**
  * 1:1 beveled skeleton matching the active Question panel and 2x2 Answer Grid
- * while Gemini generates a custom interview deck.
+ * while a live question deck is being generated.
  */
 export const QuestionSkeleton: React.FC<QuestionSkeletonProps> = ({
   categoryLabel,
@@ -34,10 +22,11 @@ export const QuestionSkeleton: React.FC<QuestionSkeletonProps> = ({
 }) => {
   const [msgIndex, setMsgIndex] = useState(0);
   const [elapsedSec, setElapsedSec] = useState(0);
+  const msg = getMessages(language).skeleton;
 
   useEffect(() => {
     const msgTimer = window.setInterval(() => {
-      setMsgIndex((prev) => (prev + 1) % LOADING_MESSAGES[language].length);
+      setMsgIndex((prev) => (prev + 1) % msg.messages.length);
     }, 2200);
     const clockTimer = window.setInterval(() => {
       setElapsedSec((prev) => prev + 1);
@@ -46,9 +35,9 @@ export const QuestionSkeleton: React.FC<QuestionSkeletonProps> = ({
       window.clearInterval(msgTimer);
       window.clearInterval(clockTimer);
     };
-  }, [language]);
+  }, [msg.messages.length]);
 
-  const statusText = LOADING_MESSAGES[language][msgIndex];
+  const statusText = msg.messages[msgIndex % msg.messages.length];
 
   return (
     <div
@@ -58,7 +47,6 @@ export const QuestionSkeleton: React.FC<QuestionSkeletonProps> = ({
       aria-busy="true"
       data-testid="question-skeleton"
     >
-      {/* Top unboxed status line matching gameplay metadata */}
       <div className="flex flex-wrap items-center justify-between gap-3 text-sm">
         <div className="flex flex-wrap items-center gap-2 text-slate-600 dark:text-slate-300">
           <span className="hidden sm:inline">{categoryLabel}</span>
@@ -80,13 +68,12 @@ export const QuestionSkeleton: React.FC<QuestionSkeletonProps> = ({
               onClick={onCancel}
               className="text-xs font-semibold text-slate-600 underline underline-offset-4 transition-colors hover:text-amber-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-500 dark:text-slate-300 dark:hover:text-amber-300"
             >
-              {language === 'en' ? 'Cancel' : 'Cancelar'}
+              {msg.cancel}
             </button>
           )}
         </div>
       </div>
 
-      {/* Beveled Question Skeleton matching Question box height */}
       <div className="bevel-panel bg-slate-900/14 p-px dark:bg-amber-400/24">
         <div className="bevel-panel-inner bg-white/95 p-6 sm:p-8 dark:bg-[#091426]">
           <div className="animate-pulse space-y-3">
@@ -94,18 +81,11 @@ export const QuestionSkeleton: React.FC<QuestionSkeletonProps> = ({
             <div className="h-6 w-2/3 rounded bg-slate-900/10 sm:h-7 dark:bg-white/10" />
           </div>
           <p className="mt-5 font-mono text-xs text-slate-500 dark:text-slate-400">
-            {elapsedSec >= 10
-              ? language === 'en'
-                ? `Still generating "${topicLabel}". You can wait a moment longer or cancel to go back.`
-                : `Seguimos generando "${topicLabel}". Puedes esperar un poco más o cancelar para volver.`
-              : language === 'en'
-                ? `Preparing custom deck for "${topicLabel}". This usually takes a few seconds.`
-                : `Preparando preguntas personalizadas para "${topicLabel}". Suele tardar unos segundos.`}
+            {elapsedSec >= 10 ? msg.stillGenerating(topicLabel) : msg.preparing(topicLabel)}
           </p>
         </div>
       </div>
 
-      {/* 2x2 Beveled Answer Grid Skeleton */}
       <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2" aria-hidden="true">
         {OPTION_LETTERS.map((letter) => (
           <div

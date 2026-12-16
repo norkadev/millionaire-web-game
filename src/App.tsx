@@ -2,11 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import confetti from 'canvas-confetti';
 import {
   PRIZE_LADDER,
-  computeAudiencePoll,
-  computeEliminatedOptions,
   computeUnlockedBadges,
   getGuaranteedScore,
-  getRungPoints,
 } from './game/engine';
 import {
   playCorrectSound,
@@ -17,20 +14,17 @@ import {
 import { buildTopicGlyph, resolveCustomCategoryLabel } from './game/customDeck';
 import { CATEGORIES, TOPICS } from './game/questions';
 import { buildHostQuestionScript, buildHostWrongFeedbackScript } from './game/voice';
+import { getMessages, isPolicyErrorCode } from './i18n/messages';
+import { useGameKeyboard } from './hooks/useGameKeyboard';
+import { useGameSession } from './hooks/useGameSession';
 import { useIntroAudio } from './hooks/useIntroAudio';
+import { usePlayerProfile } from './hooks/usePlayerProfile';
+import { useQuestionDeck } from './hooks/useQuestionDeck';
 import { useVoiceInterviewer } from './hooks/useVoiceInterviewer';
 import type {
-  AnswerPhase,
-  AudiencePollResult,
   CategoryId,
-  GamePhase,
-  Language,
-  LifelineState,
   LocalizedText,
-  PersistedProfile,
   QuestionItem,
-  RunSummary,
-  ThemeMode,
   TopicId,
   TopicMeta,
 } from './game/types';
@@ -39,45 +33,6 @@ import { GameScreen } from './components/GameScreen';
 import { StudioBackdrop } from './components/StudioBackdrop';
 import { SummaryScreen } from './components/SummaryScreen';
 import { TitleScreen } from './components/TitleScreen';
-
-const STORAGE_KEY = 'interview-millionaire-profile-v1';
-
-const DEFAULT_PROFILE: PersistedProfile = {
-  playerName: 'norkadev',
-  bestScore: 0,
-  totalGames: 0,
-  unlockedBadges: [],
-  language: 'en',
-  theme: 'dark',
-  muted: false,
-};
-
-function loadProfile(): PersistedProfile {
-  try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return DEFAULT_PROFILE;
-    const parsed = JSON.parse(raw) as Partial<PersistedProfile>;
-    return {
-      playerName: typeof parsed.playerName === 'string' && parsed.playerName.trim() ? parsed.playerName : DEFAULT_PROFILE.playerName,
-      bestScore: typeof parsed.bestScore === 'number' ? parsed.bestScore : 0,
-      totalGames: typeof parsed.totalGames === 'number' ? parsed.totalGames : 0,
-      unlockedBadges: Array.isArray(parsed.unlockedBadges) ? parsed.unlockedBadges : [],
-      language: parsed.language === 'es' ? 'es' : 'en',
-      theme: parsed.theme === 'light' ? 'light' : 'dark',
-      muted: Boolean(parsed.muted),
-    };
-  } catch {
-    return DEFAULT_PROFILE;
-  }
-}
-
-function saveProfile(profile: PersistedProfile): void {
-  try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(profile));
-  } catch {
-    // Ignore storage quota / privacy mode errors
-  }
-}
 
 function fireCelebration(intensity: 'milestone' | 'victory'): void {
   if (typeof window === 'undefined') return;
@@ -100,182 +55,84 @@ function toTopicSlug(input: string): string {
   );
 }
 
-function localizeGenerationError(
-  code: string | undefined,
-  serverMessage: string,
-  language: Language
-): string {
-  switch (code) {
-    case 'MISSING_API_KEY':
-      return language === 'en'
-        ? 'The question service is not configured yet. Please add an API key on the server.'
-        : 'El servicio de preguntas aún no está configurado. Agrega una clave de API en el servidor.';
-    case 'API_KEY_INVALID':
-      return language === 'en'
-        ? 'Configured API keys were rejected. Please verify your server environment variables.'
-        : 'Las claves de API configuradas fueron rechazadas. Verifica tus variables de entorno en el servidor.';
-    case 'QUOTA_EXCEEDED':
-      return language === 'en'
-        ? 'Rate limit or quota reached across available providers. Please wait a moment and try again.'
-        : 'Se alcanzó el límite de solicitudes o cuota en los proveedores disponibles. Espera un momento e inténtalo de nuevo.';
-    case 'UNSAFE_TOPIC':
-      return (
-        serverMessage ||
-        (language === 'en'
-          ? 'This topic is not allowed because it may affect human safety or wellbeing. Please choose a safe technical or practical topic.'
-          : 'Este tema no está permitido porque puede atentar contra la seguridad o el bienestar de las personas. Elige un tema técnico o práctico seguro.')
-      );
-    case 'INVALID_TOPIC':
-      return (
-        serverMessage ||
-        (language === 'en'
-          ? 'Please enter a valid technical or practical topic name.'
-          : 'Por favor ingresa un tema técnico o práctico válido.')
-      );
-    case 'INVALID_CATEGORY':
-      return (
-        serverMessage ||
-        (language === 'en'
-          ? 'Please enter a valid category.'
-          : 'Por favor ingresa una categoría válida.')
-      );
-    case 'TIMEOUT':
-      return language === 'en'
-        ? 'Generating this topic took too long. Please try again.'
-        : 'La generación tardó demasiado. Inténtalo de nuevo.';
-    case 'GENERATION_FAILED':
-      return language === 'en'
-        ? 'Could not generate questions right now. Please try again.'
-        : 'No se pudieron generar las preguntas en este momento. Inténtalo de nuevo.';
-    default:
-      return serverMessage;
-  }
-}
-
-function isPolicyErrorCode(code: string | null): boolean {
-  return code === 'UNSAFE_TOPIC' || code === 'INVALID_TOPIC' || code === 'INVALID_CATEGORY';
-}
-
 export default function App() {
-  const [profile, setProfile] = useState<PersistedProfile>(() => loadProfile());
-  const [selectedCategory, setSelectedCategory] = useState<CategoryId>('languages');
-  const [selectedTopic, setSelectedTopic] = useState<TopicId>('java');
-  const [isCustomCategory, setIsCustomCategory] = useState<boolean>(false);
-  const [customCategoryInput, setCustomCategoryInput] = useState<string>('');
-  const [isCustomTopic, setIsCustomTopic] = useState<boolean>(false);
-  const [customTopicInput, setCustomTopicInput] = useState<string>('');
-  const [customTopicError, setCustomTopicError] = useState<string | null>(null);
-  const [customTopicMeta, setCustomTopicMeta] = useState<TopicMeta | null>(null);
-  const [activeQuestions, setActiveQuestions] = useState<QuestionItem[] | null>(null);
-  const [isGenerating, setIsGenerating] = useState<boolean>(false);
-  const [generationError, setGenerationError] = useState<string | null>(null);
-  const [generationErrorCode, setGenerationErrorCode] = useState<string | null>(null);
+  const {
+    profile,
+    setPlayerName,
+    ensureSafePlayerName,
+    toggleLanguage,
+    toggleTheme,
+    toggleMute,
+    recordRunCompletion,
+  } = usePlayerProfile();
 
-  const [phase, setPhase] = useState<GamePhase>('title');
-  const [step, setStep] = useState<number>(1);
-  const [score, setScore] = useState<number>(0);
-  const [correctCount, setCorrectCount] = useState<number>(0);
-  const [streak, setStreak] = useState<number>(0);
-  const [maxStreak, setMaxStreak] = useState<number>(0);
-  const [answerPhase, setAnswerPhase] = useState<AnswerPhase>('idle');
-  const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
-  const [eliminatedIndices, setEliminatedIndices] = useState<number[]>([]);
-  const [lifelines, setLifelines] = useState<LifelineState>({
-    fiftyFifty: false,
-    hint: false,
-    audience: false,
-  });
-  const [hintVisible, setHintVisible] = useState<boolean>(false);
-  const [audiencePoll, setAudiencePoll] = useState<AudiencePollResult | null>(null);
-  const [runSalt, setRunSalt] = useState<string>('initial');
-  const [summary, setSummary] = useState<RunSummary | null>(null);
+  const {
+    session,
+    startRun,
+    lockAndRevealAnswer,
+    advanceQuestion,
+    useFiftyFifty,
+    useHint,
+    useAudience,
+    finishRun,
+    leaveGame,
+  } = useGameSession();
 
-  const lockTimerRef = useRef<number | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
-  const autostartDoneRef = useRef<boolean>(false);
-
+  const deck = useQuestionDeck(profile.language);
   const introAudio = useIntroAudio({
     language: profile.language,
     muted: profile.muted,
   });
 
+  // Title-screen setup form state
+  const [selectedCategory, setSelectedCategory] = useState<CategoryId>('languages');
+  const [selectedTopic, setSelectedTopic] = useState<TopicId>('java');
+  const [isCustomCategory, setIsCustomCategory] = useState(false);
+  const [customCategoryInput, setCustomCategoryInput] = useState('');
+  const [isCustomTopic, setIsCustomTopic] = useState(false);
+  const [customTopicInput, setCustomTopicInput] = useState('');
+  const [customTopicError, setCustomTopicError] = useState<string | null>(null);
+  const [customTopicMeta, setCustomTopicMeta] = useState<TopicMeta | null>(null);
+
+  const autostartDoneRef = useRef(false);
+  const selectOptionRef = useRef<(index: number) => void>(() => {});
+  const lastSpokenQuestionRef = useRef<string | null>(null);
+  const lastSpokenWrongRef = useRef<string | null>(null);
+
   const currentQuestion: QuestionItem | null =
-    activeQuestions && activeQuestions.length > 0 ? (activeQuestions[step - 1] ?? activeQuestions[0]) : null;
+    deck.questions && deck.questions.length > 0
+      ? (deck.questions[session.step - 1] ?? deck.questions[0])
+      : null;
+
   const currentTopicMeta = useMemo(() => {
-    if (customTopicMeta) {
-      return customTopicMeta;
-    }
+    if (customTopicMeta) return customTopicMeta;
     return TOPICS.find((t) => t.id === selectedTopic) ?? TOPICS[0];
   }, [customTopicMeta, selectedTopic]);
 
-  // Sync Tailwind v4 `.dark` class on <html>
-  useEffect(() => {
-    const root = document.documentElement;
-    if (profile.theme === 'dark') {
-      root.classList.add('dark');
-    } else {
-      root.classList.remove('dark');
-    }
-    saveProfile(profile);
-  }, [profile]);
+  const canListenByVoice =
+    session.phase === 'playing' &&
+    session.answerPhase === 'idle' &&
+    !deck.isGenerating &&
+    !deck.generationError &&
+    currentQuestion !== null;
 
-  // Mirror state machine to document.body.dataset.state
-  useEffect(() => {
-    document.body.dataset.state = phase === 'summary' ? 'gameover' : phase;
-  }, [phase]);
+  const voice = useVoiceInterviewer({
+    language: profile.language,
+    canListen: canListenByVoice,
+    eliminatedIndices: session.eliminatedIndices,
+    onAnswerRecognized: (optionIndex) => {
+      selectOptionRef.current(optionIndex);
+    },
+  });
 
-  // Cleanup timer and pending request on unmount
-  useEffect(() => {
-    return () => {
-      if (lockTimerRef.current !== null) {
-        window.clearTimeout(lockTimerRef.current);
-      }
-      abortRef.current?.abort();
-    };
-  }, []);
-
-  const clearPendingTimer = useCallback(() => {
-    if (lockTimerRef.current !== null) {
-      window.clearTimeout(lockTimerRef.current);
-      lockTimerRef.current = null;
-    }
-  }, []);
-
-  const abortPendingGeneration = useCallback(() => {
-    if (abortRef.current) {
-      abortRef.current.abort();
-      abortRef.current = null;
-    }
-  }, []);
-
-  const resetRunState = useCallback(() => {
-    setRunSalt(`${Date.now()}`);
-    setStep(1);
-    setScore(0);
-    setCorrectCount(0);
-    setStreak(0);
-    setMaxStreak(0);
-    setAnswerPhase('idle');
-    setSelectedIndex(null);
-    setEliminatedIndices([]);
-    setLifelines({ fiftyFifty: false, hint: false, audience: false });
-    setHintVisible(false);
-    setAudiencePoll(null);
-    setSummary(null);
-  }, []);
-
-  const requestGeneratedDeck = useCallback(
-    async (
+  const launchDeck = useCallback(
+    (
       categoryMeta: { id: CategoryId | 'custom'; label: LocalizedText },
       topicName: string,
       overrideTopicMeta?: TopicMeta
     ) => {
-      clearPendingTimer();
-      abortPendingGeneration();
-
-      const slug = toTopicSlug(topicName);
       const nextMeta: TopicMeta = overrideTopicMeta ?? {
-        id: `custom-${slug}`,
+        id: `custom-${toTopicSlug(topicName)}`,
         categoryId: categoryMeta.id,
         category: categoryMeta.label,
         label: topicName,
@@ -286,118 +143,25 @@ export default function App() {
         glyph: buildTopicGlyph(topicName),
       };
 
-      resetRunState();
       setCustomTopicMeta(nextMeta);
-      setActiveQuestions(null);
-      setGenerationError(null);
-      setGenerationErrorCode(null);
-      setIsGenerating(true);
-      setPhase('playing');
-
-      const controller = new AbortController();
-      abortRef.current = controller;
-      let timedOut = false;
-      const timeoutId = window.setTimeout(() => {
-        timedOut = true;
-        controller.abort();
-      }, 35_000);
-
-      try {
-        const response = await fetch('/api/questions/generate', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            category: categoryMeta.label.en,
-            topic: topicName,
-            language: profile.language,
-          }),
-          signal: controller.signal,
-        });
-
-        const payload = (await response.json().catch(() => ({}))) as {
-          questions?: QuestionItem[];
-          provider?: string;
-          model?: string;
-          usedFallback?: boolean;
-          fallbackFrom?: string | null;
-          error?: string;
-          code?: string;
-        };
-
-        if (controller.signal.aborted) return;
-
-        if (!response.ok || !Array.isArray(payload.questions) || payload.questions.length === 0) {
-          const fallbackMsg =
-            payload.error ||
-            (profile.language === 'en'
-              ? 'Could not generate questions right now. Please try again.'
-              : 'No se pudieron generar las preguntas en este momento. Inténtalo de nuevo.');
-          setGenerationErrorCode(payload.code ?? 'GENERATION_FAILED');
-          setGenerationError(localizeGenerationError(payload.code, fallbackMsg, profile.language));
-          setIsGenerating(false);
-          return;
-        }
-
-        if (payload.provider) {
-          const label = payload.usedFallback
-            ? `[questions] fallback activo (${payload.fallbackFrom ?? 'primary'} -> ${payload.provider})`
-            : `[questions] proveedor activo (${payload.provider})`;
-          console.info(label, {
-            provider: payload.provider,
-            model: payload.model,
-            usedFallback: Boolean(payload.usedFallback),
-            fallbackFrom: payload.fallbackFrom ?? null,
-          });
-        }
-
-        setActiveQuestions(payload.questions);
-        setIsGenerating(false);
-      } catch (err) {
-        if (timedOut) {
-          setGenerationErrorCode('TIMEOUT');
-          setGenerationError(localizeGenerationError('TIMEOUT', '', profile.language));
-          setIsGenerating(false);
-          return;
-        }
-        if (err instanceof DOMException && err.name === 'AbortError') return;
-        if (controller.signal.aborted) return;
-        setGenerationErrorCode('NETWORK_ERROR');
-        setGenerationError(
-          profile.language === 'en'
-            ? 'Network error while generating questions. Please check your connection and try again.'
-            : 'Error de red al generar las preguntas. Revisa tu conexión e inténtalo de nuevo.'
-        );
-        setIsGenerating(false);
-      } finally {
-        window.clearTimeout(timeoutId);
-        if (abortRef.current === controller) {
-          abortRef.current = null;
-        }
-      }
+      startRun();
+      void deck.requestDeck(categoryMeta.label, topicName);
     },
-    [abortPendingGeneration, clearPendingTimer, profile.language, resetRunState]
+    [deck, startRun]
   );
 
   const startGame = useCallback(() => {
-    clearPendingTimer();
     introAudio.stopIntro();
-    const safeName = profile.playerName.trim() || 'norkadev';
-    if (safeName !== profile.playerName) {
-      setProfile((prev) => ({ ...prev, playerName: safeName }));
-    }
+    ensureSafePlayerName();
 
+    const msg = getMessages(profile.language).title;
     const usesCustom = isCustomCategory || isCustomTopic;
+
     if (usesCustom) {
       const trimmedTopic = customTopicInput.trim();
       if (!trimmedTopic) {
         setCustomTopicError(
-          isCustomCategory
-            ? profile.language === 'en'
-              ? 'Enter a topic name, for example Kubernetes, Engines, or Cooking.'
-              : 'Escribe un tema, por ejemplo Kubernetes, Motores o Cocina.'
-            : profile.language === 'en'
-              ? 'Enter a topic name, for example C# or MongoDB.'
-              : 'Escribe un tema, por ejemplo C# o MongoDB.'
+          isCustomCategory ? msg.customCategoryMissingTopic : msg.customTopicMissing
         );
         document.getElementById('custom-topic-input')?.focus();
         return;
@@ -415,39 +179,32 @@ export default function App() {
       if (document.activeElement instanceof HTMLElement) {
         document.activeElement.blur();
       }
-      void requestGeneratedDeck(categoryMeta, trimmedTopic);
+      launchDeck(categoryMeta, trimmedTopic);
       return;
     }
 
-    // Built-in topic: also generate live with Gemini so every run is randomized
     const topicMeta = TOPICS.find((t) => t.id === selectedTopic) ?? TOPICS[0];
     const categoryMeta = CATEGORIES.find((c) => c.id === topicMeta.categoryId) ?? CATEGORIES[0];
     if (document.activeElement instanceof HTMLElement) {
       document.activeElement.blur();
     }
-    void requestGeneratedDeck(categoryMeta, topicMeta.label, topicMeta);
+    launchDeck(categoryMeta, topicMeta.label, topicMeta);
   }, [
-    clearPendingTimer,
     customCategoryInput,
     customTopicInput,
-    introAudio.stopIntro,
+    ensureSafePlayerName,
+    introAudio,
     isCustomCategory,
     isCustomTopic,
+    launchDeck,
     profile.language,
-    profile.playerName,
-    requestGeneratedDeck,
     selectedCategory,
     selectedTopic,
   ]);
 
-  const handlePlayAgain = useCallback(() => {
-    // Always fetch a fresh random set of 10 questions from Gemini
-    startGame();
-  }, [startGame]);
-
   const handleRetryGeneration = useCallback(() => {
     if (customTopicMeta) {
-      void requestGeneratedDeck(
+      launchDeck(
         { id: customTopicMeta.categoryId, label: customTopicMeta.category },
         customTopicMeta.label,
         customTopicMeta
@@ -455,271 +212,136 @@ export default function App() {
       return;
     }
     startGame();
-  }, [customTopicMeta, requestGeneratedDeck, startGame]);
+  }, [customTopicMeta, launchDeck, startGame]);
 
-  // Support `?autostart=1` query param
-  useEffect(() => {
-    if (autostartDoneRef.current) return;
-    autostartDoneRef.current = true;
-    const params = new URLSearchParams(window.location.search);
-    if (params.get('autostart') === '1') {
-      startGame();
-    }
-  }, [startGame]);
-
-  const finishRun = useCallback(
-    (finalScore: number, finalCorrect: number, finalMaxStreak: number, completed: boolean) => {
+  const completeCurrentRun = useCallback(
+    (completed: boolean) => {
       const usedLifelines =
-        (lifelines.fiftyFifty ? 1 : 0) + (lifelines.hint ? 1 : 0) + (lifelines.audience ? 1 : 0);
-      const guaranteedScore = getGuaranteedScore(finalCorrect);
+        (session.lifelines.fiftyFifty ? 1 : 0) +
+        (session.lifelines.hint ? 1 : 0) +
+        (session.lifelines.audience ? 1 : 0);
+      const guaranteedScore = getGuaranteedScore(session.correctCount);
       const prevBadges = profile.unlockedBadges;
       const updatedBadges = computeUnlockedBadges({
-        correctCount: finalCorrect,
-        reachedStep: step,
-        maxStreak: finalMaxStreak,
+        correctCount: session.correctCount,
+        reachedStep: session.step,
+        maxStreak: session.maxStreak,
         usedLifelines,
         completedRun: completed,
         existingBadges: prevBadges,
       });
-      const newlyUnlocked = updatedBadges.filter((id) => !prevBadges.includes(id));
 
-      setProfile((prev) => ({
-        ...prev,
-        bestScore: Math.max(prev.bestScore, finalScore),
-        totalGames: prev.totalGames + 1,
-        unlockedBadges: updatedBadges,
-      }));
-
-      setSummary({
+      recordRunCompletion(session.score, updatedBadges);
+      finishRun({
         topic: isCustomTopic && customTopicMeta ? customTopicMeta.id : selectedTopic,
         topicLabel: isCustomTopic ? customTopicMeta?.label : undefined,
         playerName: profile.playerName.trim() || 'norkadev',
-        score: finalScore,
+        score: session.score,
         guaranteedScore,
-        correctCount: finalCorrect,
+        correctCount: session.correctCount,
         totalQuestions: PRIZE_LADDER.length,
-        maxStreak: finalMaxStreak,
+        maxStreak: session.maxStreak,
         usedLifelines,
-        reachedStep: step,
+        reachedStep: session.step,
         completedRun: completed,
-        newlyUnlockedBadges: newlyUnlocked,
+        newlyUnlockedBadges: updatedBadges.filter((id) => !prevBadges.includes(id)),
       });
 
-      setPhase('summary');
       if (completed) {
         fireCelebration('victory');
       }
     },
-    [customTopicMeta, isCustomTopic, lifelines, profile.playerName, profile.unlockedBadges, selectedTopic, step]
+    [
+      customTopicMeta,
+      finishRun,
+      isCustomTopic,
+      profile.playerName,
+      profile.unlockedBadges,
+      recordRunCompletion,
+      selectedTopic,
+      session,
+    ]
   );
-
-  const selectOptionRef = useRef<(index: number) => void>(() => {});
-  const lastSpokenQuestionRef = useRef<string | null>(null);
-  const lastSpokenWrongRef = useRef<string | null>(null);
-
-  const canListenByVoice =
-    phase === 'playing' && answerPhase === 'idle' && !isGenerating && !generationError && currentQuestion !== null;
-
-  const voice = useVoiceInterviewer({
-    language: profile.language,
-    canListen: canListenByVoice,
-    eliminatedIndices,
-    onAnswerRecognized: (optionIndex) => {
-      selectOptionRef.current(optionIndex);
-    },
-  });
 
   const handleSelectOption = useCallback(
     (index: number) => {
-      if (phase !== 'playing' || answerPhase !== 'idle' || isGenerating || generationError || !currentQuestion) return;
-      if (eliminatedIndices.includes(index)) return;
+      if (
+        session.phase !== 'playing' ||
+        session.answerPhase !== 'idle' ||
+        deck.isGenerating ||
+        deck.generationError ||
+        !currentQuestion
+      ) {
+        return;
+      }
+      if (session.eliminatedIndices.includes(index)) return;
 
       voice.stopAll();
-      setSelectedIndex(index);
-      setAnswerPhase('locked');
       playLockInSound(profile.muted);
-
-      lockTimerRef.current = window.setTimeout(() => {
-        const isCorrect = index === currentQuestion.correctIndex;
-        const rung = PRIZE_LADDER[step - 1];
-        setAnswerPhase('revealed');
-
+      lockAndRevealAnswer(index, currentQuestion, (isCorrect, isMilestone) => {
         if (isCorrect) {
-          const nextScore = getRungPoints(step);
-          const nextStreak = streak + 1;
-          setScore(nextScore);
-          setCorrectCount((c) => c + 1);
-          setStreak(nextStreak);
-          setMaxStreak((m) => Math.max(m, nextStreak));
-          playCorrectSound(profile.muted, rung?.milestone);
-          if (rung?.milestone && step < 10) {
+          playCorrectSound(profile.muted, isMilestone);
+          if (isMilestone && session.step < PRIZE_LADDER.length) {
             fireCelebration('milestone');
           }
         } else {
-          setStreak(0);
           playWrongSound(profile.muted);
         }
-        lockTimerRef.current = null;
-      }, 480);
+      });
     },
-    [answerPhase, currentQuestion, eliminatedIndices, generationError, isGenerating, phase, profile.muted, step, streak, voice]
+    [currentQuestion, deck.generationError, deck.isGenerating, lockAndRevealAnswer, profile.muted, session, voice]
   );
 
   selectOptionRef.current = handleSelectOption;
 
   const handleNextQuestion = useCallback(() => {
-    if (phase !== 'playing' || answerPhase !== 'revealed' || !currentQuestion) return;
-    const wasCorrect = selectedIndex === currentQuestion.correctIndex;
-
+    if (session.phase !== 'playing' || session.answerPhase !== 'revealed' || !currentQuestion) {
+      return;
+    }
+    const wasCorrect = session.selectedIndex === currentQuestion.correctIndex;
     if (!wasCorrect) {
-      finishRun(score, correctCount, maxStreak, false);
+      completeCurrentRun(false);
       return;
     }
-
-    if (step >= PRIZE_LADDER.length) {
-      finishRun(score, correctCount, maxStreak, true);
+    if (session.step >= PRIZE_LADDER.length) {
+      completeCurrentRun(true);
       return;
     }
-
-    setStep((s) => s + 1);
-    setAnswerPhase('idle');
-    setSelectedIndex(null);
-    setEliminatedIndices([]);
-    setHintVisible(false);
-    setAudiencePoll(null);
-  }, [answerPhase, correctCount, currentQuestion, finishRun, maxStreak, phase, score, selectedIndex, step]);
+    advanceQuestion();
+  }, [advanceQuestion, completeCurrentRun, currentQuestion, session]);
 
   const handleUseFiftyFifty = useCallback(() => {
-    if (phase !== 'playing' || answerPhase !== 'idle' || lifelines.fiftyFifty || !currentQuestion) return;
+    if (session.phase !== 'playing' || session.answerPhase !== 'idle' || session.lifelines.fiftyFifty || !currentQuestion) {
+      return;
+    }
     playLifelineSound(profile.muted);
-    setLifelines((prev) => ({ ...prev, fiftyFifty: true }));
-    setEliminatedIndices(computeEliminatedOptions(currentQuestion, runSalt));
-  }, [answerPhase, currentQuestion, lifelines.fiftyFifty, phase, profile.muted, runSalt]);
+    useFiftyFifty(currentQuestion);
+  }, [currentQuestion, profile.muted, session, useFiftyFifty]);
 
   const handleUseHint = useCallback(() => {
-    if (phase !== 'playing' || answerPhase !== 'idle' || lifelines.hint || !currentQuestion) return;
+    if (session.phase !== 'playing' || session.answerPhase !== 'idle' || session.lifelines.hint || !currentQuestion) {
+      return;
+    }
     playLifelineSound(profile.muted);
-    setLifelines((prev) => ({ ...prev, hint: true }));
-    setHintVisible(true);
-  }, [answerPhase, currentQuestion, lifelines.hint, phase, profile.muted]);
+    useHint();
+  }, [currentQuestion, profile.muted, session, useHint]);
 
   const handleUseAudience = useCallback(() => {
-    if (phase !== 'playing' || answerPhase !== 'idle' || lifelines.audience || !currentQuestion) return;
+    if (session.phase !== 'playing' || session.answerPhase !== 'idle' || session.lifelines.audience || !currentQuestion) {
+      return;
+    }
     playLifelineSound(profile.muted);
-    setLifelines((prev) => ({ ...prev, audience: true }));
-    setAudiencePoll(computeAudiencePoll(currentQuestion, eliminatedIndices, runSalt));
-  }, [answerPhase, currentQuestion, eliminatedIndices, lifelines.audience, phase, profile.muted, runSalt]);
+    useAudience(currentQuestion);
+  }, [currentQuestion, profile.muted, session, useAudience]);
 
   const handleLeaveGame = useCallback(() => {
-    clearPendingTimer();
-    abortPendingGeneration();
+    deck.resetDeckState();
     voice.stopAll();
     voice.clearVoiceNotice();
     lastSpokenQuestionRef.current = null;
     lastSpokenWrongRef.current = null;
-    setIsGenerating(false);
-    setGenerationError(null);
-    setGenerationErrorCode(null);
-    setPhase('title');
-    setAnswerPhase('idle');
-    setSelectedIndex(null);
-  }, [abortPendingGeneration, clearPendingTimer, voice]);
-
-  // Reset spoken tracking whenever voice mode is turned off or player leaves playing
-  useEffect(() => {
-    if (!voice.voiceEnabled || phase !== 'playing') {
-      lastSpokenQuestionRef.current = null;
-      lastSpokenWrongRef.current = null;
-    }
-    if (phase !== 'playing') {
-      voice.stopAll();
-    }
-  }, [phase, voice.voiceEnabled, voice.stopAll]);
-
-  // Auto-read each new question + options A-D, then listen for the player's answer
-  useEffect(() => {
-    if (
-      !voice.voiceEnabled ||
-      phase !== 'playing' ||
-      isGenerating ||
-      generationError ||
-      !currentQuestion ||
-      answerPhase !== 'idle'
-    ) {
-      return;
-    }
-    const key = `${runSalt}-${step}`;
-    if (lastSpokenQuestionRef.current === key) return;
-    lastSpokenQuestionRef.current = key;
-    const script = buildHostQuestionScript(currentQuestion, step, profile.language, eliminatedIndices);
-    void voice.speakAndMaybeListen(script, 'question', true);
-  }, [
-    answerPhase,
-    currentQuestion,
-    eliminatedIndices,
-    generationError,
-    isGenerating,
-    phase,
-    profile.language,
-    runSalt,
-    step,
-    voice.speakAndMaybeListen,
-    voice.voiceEnabled,
-  ]);
-
-  // Auto-read dramatic technical feedback when the player misses a question
-  useEffect(() => {
-    if (
-      !voice.voiceEnabled ||
-      phase !== 'playing' ||
-      !currentQuestion ||
-      answerPhase !== 'revealed' ||
-      selectedIndex === null ||
-      selectedIndex === currentQuestion.correctIndex
-    ) {
-      return;
-    }
-    const wrongKey = `${runSalt}-${step}-wrong`;
-    if (lastSpokenWrongRef.current === wrongKey) return;
-    lastSpokenWrongRef.current = wrongKey;
-    const script = buildHostWrongFeedbackScript(currentQuestion, profile.language);
-    void voice.speakAndMaybeListen(script, 'feedback', false);
-  }, [
-    answerPhase,
-    currentQuestion,
-    phase,
-    profile.language,
-    runSalt,
-    selectedIndex,
-    step,
-    voice.speakAndMaybeListen,
-    voice.voiceEnabled,
-  ]);
-
-  const handleReplayQuestion = useCallback(() => {
-    if (!currentQuestion || !voice.voiceEnabled) return;
-    const script = buildHostQuestionScript(currentQuestion, step, profile.language, eliminatedIndices);
-    void voice.speakAndMaybeListen(script, 'question', true);
-  }, [currentQuestion, eliminatedIndices, profile.language, step, voice]);
-
-  const toggleLanguage = useCallback(() => {
-    setProfile((prev) => ({ ...prev, language: prev.language === 'en' ? 'es' : 'en' }));
-  }, []);
-
-  const toggleTheme = useCallback(() => {
-    setProfile((prev) => ({
-      ...prev,
-      theme: (prev.theme === 'dark' ? 'light' : 'dark') as ThemeMode,
-    }));
-  }, []);
-
-  const toggleMute = useCallback(() => {
-    setProfile((prev) => ({ ...prev, muted: !prev.muted }));
-  }, []);
-
-  const handleNameChange = useCallback((name: string) => {
-    setProfile((prev) => ({ ...prev, playerName: name }));
-  }, []);
+    leaveGame();
+  }, [deck, leaveGame, voice]);
 
   const handleCategoryChange = useCallback((category: CategoryId) => {
     setSelectedCategory(category);
@@ -731,16 +353,6 @@ export default function App() {
     }
   }, []);
 
-  const handleSelectCustomCategory = useCallback(() => {
-    setIsCustomCategory(true);
-    setIsCustomTopic(true);
-    setCustomTopicError(null);
-  }, []);
-
-  const handleCustomCategoryChange = useCallback((value: string) => {
-    setCustomCategoryInput(value);
-  }, []);
-
   const handleTopicChange = useCallback((topic: TopicId) => {
     setIsCustomCategory(false);
     setIsCustomTopic(false);
@@ -748,52 +360,119 @@ export default function App() {
     setSelectedTopic(topic);
   }, []);
 
-  const handleSelectCustomMode = useCallback(() => {
-    setIsCustomTopic(true);
-    setCustomTopicError(null);
-  }, []);
+  const handleReplayQuestion = useCallback(() => {
+    if (!currentQuestion || !voice.voiceEnabled) return;
+    const script = buildHostQuestionScript(
+      currentQuestion,
+      session.step,
+      profile.language,
+      session.eliminatedIndices
+    );
+    void voice.speakAndMaybeListen(script, 'question', true);
+  }, [currentQuestion, profile.language, session.eliminatedIndices, session.step, voice]);
 
-  const handleCustomTopicChange = useCallback((value: string) => {
-    setCustomTopicInput(value);
-    setCustomTopicError(null);
-  }, []);
-
-  // Keyboard shortcuts across screens
+  // Support `?autostart=1` query param
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      const inInput = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT');
-      if (inInput) return;
+    if (autostartDoneRef.current) return;
+    autostartDoneRef.current = true;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('autostart') === '1') {
+      startGame();
+    }
+  }, [startGame]);
 
-      if (phase === 'title' && (e.key === 'Enter' || e.key === ' ')) {
-        e.preventDefault();
-        startGame();
-        return;
-      }
+  // Reset spoken tracking whenever voice turns off or player leaves gameplay
+  useEffect(() => {
+    if (!voice.voiceEnabled || session.phase !== 'playing') {
+      lastSpokenQuestionRef.current = null;
+      lastSpokenWrongRef.current = null;
+    }
+    if (session.phase !== 'playing') {
+      voice.stopAll();
+    }
+  }, [session.phase, voice.stopAll, voice.voiceEnabled]);
 
-      if (phase === 'playing' && !isGenerating && !generationError) {
-        const upper = e.key.toUpperCase();
-        if (answerPhase === 'idle') {
-          if (upper === 'A' || e.key === '1') handleSelectOption(0);
-          else if (upper === 'B' || e.key === '2') handleSelectOption(1);
-          else if (upper === 'C' || e.key === '3') handleSelectOption(2);
-          else if (upper === 'D' || e.key === '4') handleSelectOption(3);
-        } else if (answerPhase === 'revealed' && (e.key === 'Enter' || e.key === ' ')) {
-          e.preventDefault();
-          handleNextQuestion();
-        }
-      }
-    };
+  // Auto-read each new question + options A-D, then listen for spoken answer
+  useEffect(() => {
+    if (
+      !voice.voiceEnabled ||
+      session.phase !== 'playing' ||
+      deck.isGenerating ||
+      deck.generationError ||
+      !currentQuestion ||
+      session.answerPhase !== 'idle'
+    ) {
+      return;
+    }
+    const key = `${session.runSalt}-${session.step}`;
+    if (lastSpokenQuestionRef.current === key) return;
+    lastSpokenQuestionRef.current = key;
+    const script = buildHostQuestionScript(
+      currentQuestion,
+      session.step,
+      profile.language,
+      session.eliminatedIndices
+    );
+    void voice.speakAndMaybeListen(script, 'question', true);
+  }, [
+    currentQuestion,
+    deck.generationError,
+    deck.isGenerating,
+    profile.language,
+    session.answerPhase,
+    session.eliminatedIndices,
+    session.phase,
+    session.runSalt,
+    session.step,
+    voice.speakAndMaybeListen,
+    voice.voiceEnabled,
+  ]);
 
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [answerPhase, generationError, handleNextQuestion, handleSelectOption, isGenerating, phase, startGame]);
+  // Auto-read technical feedback when the player misses a question
+  useEffect(() => {
+    if (
+      !voice.voiceEnabled ||
+      session.phase !== 'playing' ||
+      !currentQuestion ||
+      session.answerPhase !== 'revealed' ||
+      session.selectedIndex === null ||
+      session.selectedIndex === currentQuestion.correctIndex
+    ) {
+      return;
+    }
+    const wrongKey = `${session.runSalt}-${session.step}-wrong`;
+    if (lastSpokenWrongRef.current === wrongKey) return;
+    lastSpokenWrongRef.current = wrongKey;
+    const script = buildHostWrongFeedbackScript(currentQuestion, profile.language);
+    void voice.speakAndMaybeListen(script, 'feedback', false);
+  }, [
+    currentQuestion,
+    profile.language,
+    session.answerPhase,
+    session.phase,
+    session.runSalt,
+    session.selectedIndex,
+    session.step,
+    voice.speakAndMaybeListen,
+    voice.voiceEnabled,
+  ]);
+
+  useGameKeyboard({
+    phase: session.phase,
+    answerPhase: session.answerPhase,
+    isBlocked: deck.isGenerating || Boolean(deck.generationError),
+    onStart: startGame,
+    onSelectOption: handleSelectOption,
+    onNextQuestion: handleNextQuestion,
+  });
+
+  const footerText = getMessages(profile.language).common.footer;
 
   return (
     <div className="relative flex min-h-screen flex-col">
       <StudioBackdrop />
 
-      {phase === 'title' && (
+      {session.phase === 'title' ? (
         <TitleScreen
           playerName={profile.playerName}
           selectedCategory={selectedCategory}
@@ -808,32 +487,40 @@ export default function App() {
           theme={profile.theme}
           muted={profile.muted}
           isPlayingIntro={introAudio.isPlayingIntro}
-          onNameChange={handleNameChange}
+          onNameChange={setPlayerName}
           onCategoryChange={handleCategoryChange}
-          onSelectCustomCategory={handleSelectCustomCategory}
-          onCustomCategoryChange={handleCustomCategoryChange}
+          onSelectCustomCategory={() => {
+            setIsCustomCategory(true);
+            setIsCustomTopic(true);
+            setCustomTopicError(null);
+          }}
+          onCustomCategoryChange={setCustomCategoryInput}
           onTopicChange={handleTopicChange}
-          onSelectCustomMode={handleSelectCustomMode}
-          onCustomTopicChange={handleCustomTopicChange}
+          onSelectCustomMode={() => {
+            setIsCustomTopic(true);
+            setCustomTopicError(null);
+          }}
+          onCustomTopicChange={(value) => {
+            setCustomTopicInput(value);
+            setCustomTopicError(null);
+          }}
           onStart={startGame}
           onToggleIntro={introAudio.toggleIntro}
           onToggleLanguage={toggleLanguage}
           onToggleTheme={toggleTheme}
           onToggleMute={toggleMute}
         />
-      )}
-
-      {phase !== 'title' && (
+      ) : (
         <>
           <GameHeader
-            language={profile.language as Language}
+            language={profile.language}
             theme={profile.theme}
             muted={profile.muted}
             playerName={profile.playerName.trim() || 'norkadev'}
             badgeCount={profile.unlockedBadges.length}
-            showLeave={phase === 'playing'}
-            showLanguageToggle={phase !== 'playing'}
-            showVoiceToggle={phase === 'playing' && !voice.isVoiceUnavailable}
+            showLeave={session.phase === 'playing'}
+            showLanguageToggle={session.phase !== 'playing'}
+            showVoiceToggle={session.phase === 'playing' && !voice.isVoiceUnavailable}
             voiceEnabled={voice.voiceEnabled}
             onToggleVoice={voice.toggleVoice}
             onToggleLanguage={toggleLanguage}
@@ -842,25 +529,25 @@ export default function App() {
             onLeave={handleLeaveGame}
           />
 
-          {phase === 'playing' && (
+          {session.phase === 'playing' && (
             <GameScreen
               topic={currentTopicMeta}
               question={currentQuestion}
-              step={step}
-              score={score}
-              correctCount={correctCount}
-              streak={streak}
-              answerPhase={answerPhase}
-              selectedIndex={selectedIndex}
-              eliminatedIndices={eliminatedIndices}
-              lifelines={lifelines}
-              hintVisible={hintVisible}
-              audiencePoll={audiencePoll}
+              step={session.step}
+              score={session.score}
+              correctCount={session.correctCount}
+              streak={session.streak}
+              answerPhase={session.answerPhase}
+              selectedIndex={session.selectedIndex}
+              eliminatedIndices={session.eliminatedIndices}
+              lifelines={session.lifelines}
+              hintVisible={session.hintVisible}
+              audiencePoll={session.audiencePoll}
               language={profile.language}
-              isLoading={isGenerating}
-              loadError={generationError}
-              loadErrorCode={generationErrorCode}
-              canRetry={!isPolicyErrorCode(generationErrorCode)}
+              isLoading={deck.isGenerating}
+              loadError={deck.generationError}
+              loadErrorCode={deck.generationErrorCode}
+              canRetry={!isPolicyErrorCode(deck.generationErrorCode)}
               voiceEnabled={voice.voiceEnabled}
               voiceStatus={voice.voiceStatus}
               lastTranscript={voice.lastTranscript}
@@ -877,20 +564,18 @@ export default function App() {
             />
           )}
 
-          {phase === 'summary' && summary && (
+          {session.phase === 'summary' && session.summary && (
             <SummaryScreen
-              summary={summary}
+              summary={session.summary}
               bestScore={profile.bestScore}
               language={profile.language}
-              onPlayAgain={handlePlayAgain}
+              onPlayAgain={startGame}
               onChangeTopic={handleLeaveGame}
             />
           )}
 
           <footer className="mx-auto w-full max-w-7xl border-t border-slate-900/8 px-4 py-4 text-center text-xs text-slate-500 sm:px-6 lg:px-8 dark:border-white/8 dark:text-slate-400">
-            {profile.language === 'en'
-              ? 'Interview Millionaire · Technical practice studio by norkadev'
-              : 'Interview Millionaire · Estudio de práctica técnica por norkadev'}
+            {footerText}
           </footer>
         </>
       )}
