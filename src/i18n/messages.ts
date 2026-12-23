@@ -10,6 +10,7 @@ const EN = {
   common: {
     brand: 'Interview Millionaire',
     footerPrefix: 'Interview Millionaire · Technical practice studio by ',
+    supportKofi: 'Buy me a coffee on Ko-fi',
     unmute: 'Unmute sound effects',
     mute: 'Mute sound effects',
     toLightMode: 'Switch to light mode',
@@ -160,6 +161,7 @@ const ES: AppMessages = {
   common: {
     brand: 'Interview Millionaire',
     footerPrefix: 'Interview Millionaire · Estudio de práctica técnica por ',
+    supportKofi: 'Invítame a un café en Ko-fi',
     unmute: 'Activar sonido',
     mute: 'Silenciar sonido',
     toLightMode: 'Cambiar a modo claro',
